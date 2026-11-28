@@ -275,7 +275,7 @@ def fetch_openaq_historical(
             records = h_res.json().get("results", [])
             parsed = []
             for r in records:
-                dt_str = r.get("period", {}).get("datetimeTo", {}).get("utc")
+                dt_str = r.get("period", {}).get("datetimeFrom", {}).get("utc")  # hour start
                 val = r.get("value")
                 if dt_str and val is not None:
                     parsed.append({"time": dt_str, "pm25": float(val)})
@@ -821,7 +821,8 @@ def impute_missing_values(df: pd.DataFrame) -> pd.DataFrame:
 
     # ------------------------------------------------------------------
     # pm2_5: Hour-of-Day Historical Median (grouped by hour and day_of_week
-    # over a 30-day rolling window, causal/past-only)
+    # over a 30-day rolling window, causal/past-only), then forward-fill;
+    # leading rows with no past data are dropped (no future leakage)
     # For each missing value at timestamp T:
     #   - find rows where hour == T.hour and day_of_week == T.dayofweek
     #   - restrict to timestamps in [T - 30 days, T)
@@ -856,9 +857,22 @@ def impute_missing_values(df: pd.DataFrame) -> pd.DataFrame:
             if len(hist) > 0:
                 df.loc[idx, "pm2_5"] = hist.median()
 
-        # Final fallback: backfill any remaining edge nulls (e.g., first row
-        # where no prior 30-day history exists).
-        df["pm2_5"] = df["pm2_5"].bfill()
+        # Causal fallback only: carry the last known value forward. Never
+        # back-fill from the future. Leading rows that still have no PM2.5
+        # (no past observation exists at all) are dropped instead.
+        df["pm2_5"] = df["pm2_5"].ffill()
+        leading_nulls = df["pm2_5"].isna()
+        if leading_nulls.any():
+            if leading_nulls.all():
+                logger.warning(
+                    "No PM2.5 observations at all — pm2_5 left as NaN (check OpenAQ)."
+                )
+            else:
+                logger.warning(
+                    f"Dropping {int(leading_nulls.sum())} leading rows with no past "
+                    "PM2.5 history (avoids back-filling from the future)."
+                )
+                df = df[~leading_nulls]
 
         df = df.drop(columns=["_hour", "_dow"])
 

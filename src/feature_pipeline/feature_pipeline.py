@@ -53,14 +53,35 @@ logger = logging.getLogger("feature_pipeline")
 def _request_with_retry(method: str, url: str, max_retries: int = 3, backoff_factor: float = 2.0, **kwargs):
     """Make an HTTP request with retry logic for transient failures.
 
-    Retries on timeout and connection errors with exponential backoff.
+    Retries with exponential backoff on timeouts, connection errors, and
+    HTTP 429 / 5xx responses (honours Retry-After when present). Other 4xx
+    errors are raised immediately.
     """
     timeout = kwargs.pop("timeout", 30)
+    retry_statuses = {429, 500, 502, 503, 504}
     for attempt in range(max_retries):
         try:
             resp = requests.request(method, url, timeout=timeout, **kwargs)
             resp.raise_for_status()
             return resp
+        except requests.exceptions.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status in retry_statuses and attempt < max_retries - 1:
+                wait = backoff_factor ** attempt
+                retry_after = exc.response.headers.get("Retry-After")
+                if retry_after:
+                    try:
+                        wait = max(wait, min(float(retry_after), 60.0))
+                    except ValueError:
+                        pass
+                logger.warning(
+                    f"HTTP {status} on attempt {attempt + 1}/{max_retries}. "
+                    f"Retrying in {wait}s..."
+                )
+                time.sleep(wait)
+                continue
+            logger.error(f"Request failed: {exc}")
+            raise
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
             if attempt < max_retries - 1:
                 wait = backoff_factor ** attempt
@@ -118,6 +139,7 @@ def fetch_openmeteo_weather(
                     "wind_speed_10m",
                     "wind_direction_10m",
                 ],
+                "wind_speed_unit": "ms",
                 "timezone": "Asia/Karachi",
             }
     elif fetch_days:
@@ -133,6 +155,7 @@ def fetch_openmeteo_weather(
                     "wind_direction_10m",
                 ],
                 "past_days": past_days,
+                "wind_speed_unit": "ms",
                 "timezone": "Asia/Karachi",
             }
     else:
@@ -157,6 +180,7 @@ def fetch_openmeteo_weather(
             ],
             "past_hours": past_hours,
             "forecast_hours": forecast_hours,
+            "wind_speed_unit": "ms",
             "timezone": "Asia/Karachi",
         }
     if fetch_history_data:
@@ -344,10 +368,12 @@ def fetch_openaq(
     # ------------------------------------------------------------------
     # Fetch past 24h hourly history for PM2.5 sensor
     # ------------------------------------------------------------------
+    pm25_sensor_id = sensor_ids["pm25"]
+    openaq_payload["sensor_ids"]["pm25"] = pm25_sensor_id
     try:
         h_res = _request_with_retry(
             "GET",
-            f"{base_oaq}/sensors/{openaq_payload['sensor_ids']["pm25"]}/hours",
+            f"{base_oaq}/sensors/{pm25_sensor_id}/hours",
             params={
                 "datetime_from": dt_from,
                 "datetime_to": dt_to,
@@ -362,7 +388,7 @@ def fetch_openaq(
 
     records = []
     for r in h_res.get("results", []):
-        dt_str = r.get("period", {}).get("datetimeTo", {}).get("utc")
+        dt_str = r.get("period", {}).get("datetimeFrom", {}).get("utc")  # hour start
         val = r.get("value")
         if dt_str and val is not None:
             records.append({"time": dt_str, "pm25": float(val)})
@@ -442,12 +468,12 @@ def pm25_to_aqi(pm25: float) -> dict:
         {"cLow": 35.5, "cHigh": 55.4, "iLow": 101, "iHigh": 150, "category": "Unhealthy for Sensitive Groups"},
         {"cLow": 55.5, "cHigh": 125.4, "iLow": 151, "iHigh": 200, "category": "Unhealthy"},
         {"cLow": 125.5, "cHigh": 225.4, "iLow": 201, "iHigh": 300, "category": "Very Unhealthy"},
-        {"cLow": 225.5, "cHigh": 500.4, "iLow": 301, "iHigh": 500, "category": "Hazardous"},
+        {"cLow": 225.5, "cHigh": 325.4, "iLow": 301, "iHigh": 500, "category": "Hazardous"},
     ]
 
     bp = next((b for b in breakpoints if b["cLow"] <= c <= b["cHigh"]), None)
     if bp is None:
-        return {"aqi": 500, "category": "Hazardous"}  # Above 500.4
+        return {"aqi": 500, "category": "Hazardous"}  # Above 325.4 (AQI capped at 500)
 
     aqi = int(round(((bp["iHigh"] - bp["iLow"]) / (bp["cHigh"] - bp["cLow"])) * (c - bp["cLow"]) + bp["iLow"]))
 
@@ -621,12 +647,18 @@ def build_features(raw: Dict[str, Any]) -> pd.DataFrame:
     if openaq_pm25_records:
         openaq_df = pd.DataFrame(openaq_pm25_records)
         if not openaq_df.empty and "time" in openaq_df.columns and "pm25" in openaq_df.columns:
-            openaq_df["timestamp"] = pd.to_datetime(openaq_df["time"]).dt.tz_localize(None)
+            openaq_df["timestamp"] = (
+                pd.to_datetime(openaq_df["time"], utc=True)
+                .dt.tz_convert(KARACHI_TZ)
+                .dt.tz_localize(None)
+                .dt.floor("h")
+            )
 
             openaq_df = openaq_df.set_index("timestamp")[["pm25"]]
-            # Reindex OpenAQ pm25 onto OpenMeteo's hourly timestamps
-            # (OpenAQ may start 1 hour earlier/later; reindex + nearest handles misalignment)
-            openaq_pm25_reindexed = openaq_df.reindex(hist.index, method="nearest", tolerance=pd.Timedelta("1h"))
+            # Exact hour-start match onto Open-Meteo's hourly index (same join
+            # as history_backfill) — no "nearest" matching, which shifts values.
+            openaq_df = openaq_df[~openaq_df.index.duplicated(keep="last")]
+            openaq_pm25_reindexed = openaq_df.reindex(hist.index)
             if "pm2_5" not in hist.columns:
                 hist["pm2_5"] = openaq_pm25_reindexed["pm25"]
             else:
@@ -666,21 +698,6 @@ def build_features(raw: Dict[str, Any]) -> pd.DataFrame:
             if _hist_col in _last.index and pd.isna(base_row[_col]):
                 base_row[_col] = float(_last[_hist_col])
 
-    def get_diff(series: pd.Series, periods: int) -> float:
-        if len(series) < periods + 1:
-            return np.nan
-        return float(series.iloc[-1] - series.iloc[-1 - periods])
-
-    def get_roll_mean(series: pd.Series, window: int) -> float:
-        if len(series) < window:
-            return np.nan
-        return float(series.tail(window).mean())
-
-    def get_roll_std(series: pd.Series, window: int) -> float:
-        if len(series) < window:
-            return np.nan
-        return float(series.tail(window).std())
-
     # Recompute from imputed base_row wind_dir_deg (filled from hourly history).
     wind_dir_rad = (
         np.deg2rad(base_row["wind_dir_deg"])
@@ -703,41 +720,71 @@ def build_features(raw: Dict[str, Any]) -> pd.DataFrame:
         "wind_dir_cos": np.cos(wind_dir_rad),
     })
 
-    engineered_row.update({
-        "temp_diff_1h": get_diff(hist["temperature_2m"], 1),
-        "temp_diff_3h": get_diff(hist["temperature_2m"], 3),
-        "pm2_5_diff_1h": get_diff(hist["pm2_5"], 1),
-        "pm2_5_diff_3h": get_diff(hist["pm2_5"], 3),
-        "humidity_diff_1h": get_diff(hist["relative_humidity_2m"], 1),
-        "humidity_diff_3h": get_diff(hist["relative_humidity_2m"], 3),
-        "wind_speed_diff_1h": get_diff(hist["wind_speed_10m"], 1),
-        "wind_speed_diff_3h": get_diff(hist["wind_speed_10m"], 3),
-        "uv_diff_1h": get_diff(hist["uv_index"], 1) if "uv_index" in hist.columns else np.nan,
-    })
+    # ------------------------------------------------------------------
+    # Lag / difference and rolling features — calculated exactly like
+    # history_backfill.add_historical_features: pandas .diff() and
+    # .rolling(min_periods=1) over the imputed hourly history; the latest
+    # row is the current observation. Boundary nulls are filled with 0.0,
+    # as the backfill does, so short histories (e.g. the Hopsworks
+    # fallback) behave identically to the start of the training series.
+    # ------------------------------------------------------------------
+    feat = hist.rename(columns={
+        "temperature_2m": "temp_c",
+        "relative_humidity_2m": "humidity_pct",
+        "precipitation": "precip_mm",
+        "wind_speed_10m": "wind_speed_ms",
+    }).sort_index()
 
-    engineered_row.update({
-        "temp_roll_mean_6h": get_roll_mean(hist["temperature_2m"], 6),
-        "temp_roll_mean_24h": get_roll_mean(hist["temperature_2m"], 24),
-        "pm2_5_roll_mean_6h": get_roll_mean(hist["pm2_5"], 6),
-        "pm2_5_roll_mean_24h": get_roll_mean(hist["pm2_5"], 24),
-        "humidity_roll_mean_6h": get_roll_mean(hist["relative_humidity_2m"], 6),
-        "humidity_roll_mean_24h": get_roll_mean(hist["relative_humidity_2m"], 24),
-        "wind_speed_roll_mean_6h": get_roll_mean(hist["wind_speed_10m"], 6),
-        "wind_speed_roll_mean_24h": get_roll_mean(hist["wind_speed_10m"], 24),
-        "precip_roll_sum_6h": float(hist["precipitation"].tail(6).sum()) if len(hist) >= 6 else np.nan,
-        "precip_roll_sum_24h": float(hist["precipitation"].tail(24).sum()) if len(hist) >= 24 else np.nan,
-        "pm2_5_roll_std_6h": get_roll_std(hist["pm2_5"], 6),
-        "temp_roll_std_6h": get_roll_std(hist["temperature_2m"], 6),
-    })
+    _col_alias = {
+        "temp_c": "temp",
+        "pm2_5": "pm2_5",
+        "humidity_pct": "humidity",
+        "wind_speed_ms": "wind_speed",
+        "uv_index": "uv",
+    }
+
+    for col, periods in [
+        ("temp_c", [1, 3]),
+        ("pm2_5", [1, 3]),
+        ("humidity_pct", [1, 3]),
+        ("wind_speed_ms", [1, 3]),
+        ("uv_index", [1]),
+    ]:
+        short = _col_alias[col]
+        for p in periods:
+            feat[f"{short}_diff_{p}h"] = feat[col].diff(periods=p)
+
+    for col, windows in [
+        ("temp_c", [6, 24]),
+        ("pm2_5", [6, 24]),
+        ("humidity_pct", [6, 24]),
+        ("wind_speed_ms", [6, 24]),
+    ]:
+        short = _col_alias[col]
+        for w in windows:
+            feat[f"{short}_roll_mean_{w}h"] = feat[col].rolling(window=w, min_periods=1).mean()
+
+    feat["precip_roll_sum_6h"] = feat["precip_mm"].rolling(window=6, min_periods=1).sum()
+    feat["precip_roll_sum_24h"] = feat["precip_mm"].rolling(window=24, min_periods=1).sum()
+    feat["pm2_5_roll_std_6h"] = feat["pm2_5"].rolling(window=6, min_periods=1).std()
+    feat["temp_roll_std_6h"] = feat["temp_c"].rolling(window=6, min_periods=1).std()
+
+    derived_cols = [c for c in feat.columns if "_diff_" in c or "_roll_" in c]
+    engineered_row.update(
+        feat[derived_cols].iloc[-1].astype(float).fillna(0.0).to_dict()
+    )
 
     # Use the imputed pm2_5 (OpenAQ latest, filled from hourly history if missing).
     pm25_val = base_row["pm2_5"]
+    temp_val = base_row["temp_c"]
+    humidity_val = base_row["humidity_pct"]
+    wind_val = base_row["wind_speed_ms"]
 
     aqi_result = pm25_to_aqi(pm25_val)
 
     engineered_row.update({
-        "pollution_dispersion_idx": pm25_val / (wind_speed_ms + 0.5) if not np.isnan(pm25_val) else np.nan,
-        "temp_humidity_index": temp_c * (humidity_pct / 100.0) if not np.isnan(temp_c) and not np.isnan(humidity_pct) else np.nan,
+        "pollution_dispersion_idx": pm25_val / (wind_val + 0.5) if not np.isnan(pm25_val) and not np.isnan(wind_val) else np.nan,
+        "temp_humidity_index": temp_val * (humidity_val / 100.0) if not np.isnan(temp_val) and not np.isnan(humidity_val) else np.nan,
         "aqi": aqi_result["aqi"],
         # "aqi_category": aqi_result["category"],
     })
@@ -832,7 +879,7 @@ def save_to_hopsworks(
             version=feature_group_version,
             primary_key=["timestamp"],
             description="Weather and air quality features from Open-Meteo and OpenAQ",
-            online_enabled=True,
+            online_enabled=False,
             time_travel_format="HUDI",
         )
 
@@ -959,7 +1006,11 @@ def _synthesize_raw_from_fallback(
     build_features can emit a complete single-row feature DataFrame stamped
     with the current Karachi time but carrying last day's values.
     """
-    now_str = now_khi.strftime("%Y-%m-%dT%H:%M")
+    now_ts = pd.Timestamp(now_khi)
+    if now_ts.tzinfo is None:
+        now_ts = now_ts.tz_localize(KARACHI_TZ)
+    now_str = now_ts.strftime("%Y-%m-%dT%H:%M")  # Karachi-local (Open-Meteo style)
+    now_utc_str = now_ts.tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")  # OpenAQ style
 
     return {
         "om_weather": {
@@ -988,9 +1039,22 @@ def _synthesize_raw_from_fallback(
         },
         "openaq": {
             "latest": {"pm25": fb.get("pm2_5")},
-            "hourly": {"pm25": [{"time": now_str, "pm25": fb.get("pm2_5")}]},
+            "hourly": {"pm25": [{"time": now_utc_str, "pm25": fb.get("pm2_5")}]},
         },
     }
+
+
+def _source_is_empty(name: str, data: Optional[Dict[str, Any]]) -> bool:
+    """True if a fetched source returned nothing usable for build_features."""
+    if not data:
+        return True
+    if name in ("om_weather", "om_aq"):
+        return not data.get("hourly", {}).get("time")
+    if name == "openaq":
+        latest = data.get("latest", {}).get("pm25")
+        hourly = data.get("hourly", {}).get("pm25")
+        return (latest is None or pd.isna(latest)) and not hourly
+    return False
 
 
 def main():
@@ -1007,23 +1071,29 @@ def main():
     raw_data = fetch_all_sources(lat, lon, openaq_api_key=openaq_api_key)
 
     # ------------------------------------------------------------------
-    # Fallback: if the live weather API returned no data, copy last day's
+    # Fallback: if any live source returned no data, copy last day's
     # same-hour row from the Hopsworks feature store so the pipeline still
     # emits a feature row (stamped with the current Karachi time).
     # ------------------------------------------------------------------
-    if not raw_data.get("om_weather"):
+    empty_sources = [
+        k for k in ("om_weather", "om_aq", "openaq")
+        if _source_is_empty(k, raw_data.get(k))
+    ]
+    if empty_sources:
         logger.warning(
-            "Open-Meteo weather API returned no data — falling back to "
-            "Hopsworks feature store (last day, same hour)."
+            f"No usable data from {empty_sources} — falling back to Hopsworks "
+            "feature store (last day, same hour) for those sources only."
         )
         now_khi = pd.Timestamp.now(tz=KARACHI_TZ).floor("h").tz_localize(None)
         fb_row = load_last_day_from_hopsworks()
         if fb_row is None:
             logger.error(
-                "Hopsworks fallback unavailable — proceeding with empty API data."
+                f"Hopsworks fallback unavailable — proceeding with empty data for {empty_sources}."
             )
         else:
-            raw_data = _synthesize_raw_from_fallback(fb_row, now_khi)
+            synth = _synthesize_raw_from_fallback(fb_row, now_khi)
+            for k in empty_sources:
+                raw_data[k] = synth[k]
 
     raw_path = "raw_api_response.json"
     with open(raw_path, "w") as f:
