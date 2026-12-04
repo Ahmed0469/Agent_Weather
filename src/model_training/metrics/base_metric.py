@@ -264,17 +264,120 @@ class BaseMetricModel:
             naive_prob = (self.naive_val > 0).astype(float)
             return self.eval_classifier("naive", naive_pred, naive_prob), None
         return self.eval_regressor("naive (t-24h)", self.naive_val), None
-    def train_ridge(self, alpha: float = 1.0) -> Optional[tuple[EvalResult, object]]:
+    def train_ridge(
+        self, alphas: Optional[Sequence[float]] = None
+    ) -> Optional[tuple[EvalResult, object]]:
+        """Ridge regression with cross-validated alpha selection.
+
+        Uses RidgeCV to pick the best regularisation strength from a grid of
+        alphas (default: 0.001 … 1000). Falls back to a fixed alpha=1.0 Ridge
+        if cross-validation fails for any reason.
+        """
         try:
-            from sklearn.linear_model import Ridge  # type: ignore
+            from sklearn.linear_model import Ridge, RidgeCV  # type: ignore
         except Exception as exc:
             logger.warning("[%s] Ridge skipped (scikit-learn unavailable): %s", self.metric_name, exc)
             return None
+
+        if alphas is None:
+            alphas = np.logspace(-5, 5, 11).tolist()
+
         Xtr, Xval = self._impute_train_val(self.X_train, self.X_val)
-        model = Ridge(alpha=alpha, random_state=42)
-        model.fit(self._standardise(Xtr), self.y_train)
-        y_pred = model.predict(self._standardise(Xval))
-        return self.eval_regressor("ridge", y_pred), model
+        Xtr_std = self._standardise(Xtr)
+        Xval_std = self._standardise(Xval)
+
+        # Try cross-validated alpha selection first.
+        try:
+            model = RidgeCV(alphas=list(alphas), cv=5)
+            model.fit(Xtr_std, self.y_train)
+            chosen_alpha = float(model.alpha_)
+            logger.info(
+                "[%s] RidgeCV selected alpha=%.6f (from %d candidates)",
+                self.metric_name, chosen_alpha, len(alphas),
+            )
+        except Exception as cv_exc:
+            logger.warning(
+                "[%s] RidgeCV failed (%s) — falling back to fixed alpha=1.0",
+                self.metric_name, cv_exc,
+            )
+            model = Ridge(alpha=1.0, random_state=42)
+            model.fit(Xtr_std, self.y_train)
+            chosen_alpha = 1.0
+
+        y_pred = model.predict(Xval_std)
+        result = self.eval_regressor("ridge", y_pred)
+        # Annotate the note with the chosen alpha for traceability.
+        result.note = f"{result.note} | alpha={chosen_alpha:.6f}"
+        return result, model
+
+    def train_ridge_polynomial(
+        self, degree: int = 2, alphas: Optional[Sequence[float]] = None
+    ) -> Optional[tuple[EvalResult, object]]:
+        """Ridge regression with polynomial features + CV alpha selection.
+
+        Expands the input features with polynomial terms (degree=2 by default)
+        so the linear Ridge model can capture non-linear relationships, while
+        L2 regularisation keeps the expanded feature set from overfitting.
+
+        Returns a (EvalResult, (poly_transformer, ridge_model)) tuple so the
+        caller can re-apply the same polynomial transform at inference time.
+        """
+        try:
+            from sklearn.linear_model import Ridge, RidgeCV  # type: ignore
+            from sklearn.preprocessing import PolynomialFeatures  # type: ignore
+        except Exception as exc:
+            logger.warning(
+                "[%s] Ridge polynomial skipped (scikit-learn unavailable): %s",
+                self.metric_name, exc,
+            )
+            return None
+
+        if alphas is None:
+            alphas = np.logspace(-5, 5, 11).tolist()
+
+        Xtr, Xval = self._impute_train_val(self.X_train, self.X_val)
+
+        # Expand features with polynomial terms.
+        poly = PolynomialFeatures(degree=degree, include_bias=False)
+        Xtr_poly = poly.fit_transform(Xtr)
+        Xval_poly = poly.transform(Xval)
+
+        # Standardise the expanded features using train-only statistics
+        # (separate from the model's _standardiser which was fitted on
+        # the original, non-expanded features).
+        med = np.nanmedian(Xtr_poly, axis=0)
+        med = np.where(np.isfinite(med), med, 0.0)
+        Xtr_clean = np.where(
+            np.isfinite(Xtr_poly), Xtr_poly, np.broadcast_to(med, Xtr_poly.shape)
+        )
+        x_mean = Xtr_clean.mean(axis=0)
+        x_std = Xtr_clean.std(axis=0)
+        x_std = np.where(x_std == 0.0, 1.0, x_std)
+        Xtr_std = (Xtr_poly - x_mean) / x_std
+        Xval_std = (Xval_poly - x_mean) / x_std
+
+        try:
+            model = RidgeCV(alphas=list(alphas), cv=5)
+            model.fit(Xtr_std, self.y_train)
+            chosen_alpha = float(model.alpha_)
+            logger.info(
+                "[%s] RidgePoly(deg=%d)CV selected alpha=%.6f (from %d candidates, %d features)",
+                self.metric_name, degree, chosen_alpha, len(alphas), Xtr_poly.shape[1],
+            )
+        except Exception as cv_exc:
+            logger.warning(
+                "[%s] RidgePoly CV failed (%s) — falling back to fixed alpha=1.0",
+                self.metric_name, cv_exc,
+            )
+            model = Ridge(alpha=1.0, random_state=42)
+            model.fit(Xtr_std, self.y_train)
+            chosen_alpha = 1.0
+
+        y_pred = model.predict(Xval_std)
+        result = self.eval_regressor("ridge_poly", y_pred)
+        result.note = f"{result.note} | alpha={chosen_alpha:.6f} | poly_deg={degree} | n_features={Xtr_poly.shape[1]}"
+        # Return both the polynomial transformer and the fitted ridge model.
+        return result, (poly, model)
 
     def train_random_forest(
         self, n_estimators: int = 200, max_depth: Optional[int] = 10
@@ -306,6 +409,127 @@ class BaseMetricModel:
         model.fit(Xtr, self.y_train)
         y_pred = model.predict(Xval)
         return self.eval_regressor("random_forest", y_pred), model
+
+    def train_random_forest_tuned(
+        self, n_iter: int = 30, cv_folds: int = 3
+    ) -> Optional[tuple[EvalResult, object]]:
+        """Random Forest with RandomizedSearchCV hyperparameter tuning.
+
+        Searches over n_estimators, max_depth, min_samples_split,
+        min_samples_leaf, max_features, bootstrap (and class_weight for
+        classifiers) to find the best configuration for this metric.
+
+        Falls back to the default RandomForestRegressor/Classifier if the
+        search fails for any reason.
+        """
+        try:
+            from sklearn.ensemble import RandomForestRegressor, RandomForestClassifier  # type: ignore
+            from sklearn.model_selection import RandomizedSearchCV  # type: ignore
+        except Exception as exc:
+            logger.warning(
+                "[%s] RF tuned skipped (scikit-learn unavailable): %s", self.metric_name, exc
+            )
+            return None
+
+        Xtr, Xval = self._impute_train_val(self.X_train, self.X_val)
+
+        param_dist = {
+            "n_estimators": [100, 200, 300, 500],
+            "max_depth": [None, 10, 20, 30, 50],
+            "min_samples_split": [2, 5, 10, 20],
+            "min_samples_leaf": [1, 2, 4, 8],
+            "max_features": ["sqrt", "log2", None],
+            "bootstrap": [True, False],
+        }
+
+        try:
+            if self.is_classifier:
+                param_dist["class_weight"] = ["balanced", "balanced_subsample", None]
+                base = RandomForestClassifier(random_state=42)
+                y_train = self.y_train.astype(int)
+                unique_classes = np.unique(y_train)
+                scoring = "roc_auc" if unique_classes.size > 1 else "accuracy"
+                cv = RandomizedSearchCV(
+                    base, param_dist, n_iter=n_iter, cv=cv_folds, scoring=scoring,
+                    random_state=42, n_jobs=-1, verbose=0,
+                )
+                cv.fit(Xtr, y_train)
+                model_obj = cv.best_estimator_
+                logger.info(
+                    "[%s] RF tuned best params: %s (score=%.4f)",
+                    self.metric_name, cv.best_params_, cv.best_score_,
+                )
+                y_pred = model_obj.predict(Xval)
+                y_prob = None
+                if len(model_obj.classes_) > 1:
+                    try:
+                        y_prob = model_obj.predict_proba(Xval)[:, 1]
+                    except Exception:
+                        pass
+                result = self.eval_classifier("random_forest_tuned", y_pred, y_prob)
+            else:
+                base = RandomForestRegressor(random_state=42)
+                cv = RandomizedSearchCV(
+                    base, param_dist, n_iter=n_iter, cv=cv_folds,
+                    scoring="neg_root_mean_squared_error",
+                    random_state=42, n_jobs=-1, verbose=0,
+                )
+                cv.fit(Xtr, self.y_train)
+                model_obj = cv.best_estimator_
+                logger.info(
+                    "[%s] RF tuned best params: %s (score=%.4f)",
+                    self.metric_name, cv.best_params_, -cv.best_score_,
+                )
+                y_pred = model_obj.predict(Xval)
+                result = self.eval_regressor("random_forest_tuned", y_pred)
+
+            result.note = f"{result.note} | params={cv.best_params_}"
+            return result, model_obj
+
+        except Exception as exc:
+            logger.warning(
+                "[%s] RF tuned search failed (%s) — falling back to default RF",
+                self.metric_name, exc,
+            )
+            return self.train_random_forest()
+
+    def train_extratrees(
+        self, n_estimators: int = 200, max_depth: Optional[int] = 10
+    ) -> Optional[tuple[EvalResult, object]]:
+        """ExtraTrees (extremely randomized trees) as an alternative to RF.
+
+        ExtraTrees often generalizes better than Random Forest because it
+        splits on random thresholds rather than the best threshold, which
+        reduces variance and can help on small/noisy datasets.
+        """
+        try:
+            from sklearn.ensemble import ExtraTreesRegressor, ExtraTreesClassifier  # type: ignore
+        except Exception as exc:
+            logger.warning(
+                "[%s] ExtraTrees skipped (scikit-learn unavailable): %s", self.metric_name, exc
+            )
+            return None
+
+        Xtr, Xval = self._impute_train_val(self.X_train, self.X_val)
+        if self.is_classifier:
+            model = ExtraTreesClassifier(
+                n_estimators=n_estimators,
+                max_depth=max_depth,
+                random_state=42,
+                class_weight="balanced",
+            )
+            model.fit(Xtr, self.y_train.astype(int))
+            y_pred = model.predict(Xval)
+            y_prob = None
+            if len(model.classes_) > 1:
+                y_prob = model.predict_proba(Xval)[:, 1]
+            return self.eval_classifier("extratrees", y_pred, y_prob), model
+        model = ExtraTreesRegressor(
+            n_estimators=n_estimators, max_depth=max_depth, random_state=42
+        )
+        model.fit(Xtr, self.y_train)
+        y_pred = model.predict(Xval)
+        return self.eval_regressor("extratrees", y_pred), model
 
     def train_lstm(
         self, epochs: int = 15, batch_size: int = 64, hidden: int = 32, lookback: int = 24
@@ -404,7 +628,7 @@ class BaseMetricModel:
 
     def train_sarimax(
         self, order=(2, 1, 0), seasonal_order=(1, 0, 0, 24), step: int = 24
-    ) -> Optional[tuple[EvalResult, object]]:
+    ) -> Optional[tuple[EvalResult, dict]]:
         try:
             from statsmodels.tsa.statespace.sarimax import SARIMAX  # type: ignore
         except Exception as exc:
@@ -431,7 +655,23 @@ class BaseMetricModel:
                 preds.append(np.asarray(res.forecast(steps=len(yb), exog=xb), dtype=float))
                 res = res.append(yb, exog=xb, refit=False)
             y_pred = np.concatenate(preds)
-            return self.eval_regressor("sarimax", y_pred), res
+
+            # --- Save only what is needed to reconstruct + run the model ---
+            # Do NOT save the full SARIMAX results object (large, may not
+            # serialize cleanly). Save params, order settings, and the
+            # standardiser / imputation stats needed at inference time.
+            model_bundle = {
+                "model_type": "sarimax",
+                "params": res.params,
+                "order": order,
+                "seasonal_order": seasonal_order,
+                "x_mean": self._x_mean,
+                "x_std": self._x_std,
+                "impute_med": self._impute_med,
+                "feature_cols": self.feature_cols,
+                "y_train_last": self.y_train[-1:],
+            }
+            return self.eval_regressor("sarimax", y_pred), model_bundle
         except Exception as exc:
             logger.warning("[%s] SARIMAX fit failed: %s", self.metric_name, exc)
             return None

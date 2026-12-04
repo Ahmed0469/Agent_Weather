@@ -39,7 +39,7 @@ class HumidityModel(BaseMetricModel):
 
     def _train_extra_models(self):
         results = []
-        for trainer in (self.train_ridge, self.train_random_forest, self.train_xgboost, self.train_lstm, self.train_sarimax):
+        for trainer in (self.train_ridge, self.train_ridge_polynomial, self.train_random_forest, self.train_random_forest_tuned, self.train_extratrees, self.train_xgboost, self.train_lstm, self.train_sarimax):
             result = trainer()
             if result is not None:
                 results.append(result)

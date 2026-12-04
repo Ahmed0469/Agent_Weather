@@ -17,10 +17,10 @@ from __future__ import annotations
 
 import logging
 import os
-import pickle
 import tempfile
 from typing import Optional
 
+import joblib
 import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
@@ -122,8 +122,7 @@ def register_model(
                 # register that path so the model is actually stored.
                 with tempfile.TemporaryDirectory() as tmpdir:
                     model_path = os.path.join(tmpdir, "model.pkl")
-                    with open(model_path, "wb") as f:
-                        pickle.dump(model_obj, f)
+                    joblib.dump(model_obj, model_path, compress=3)
                     model_ref.save(tmpdir)
             logger.info(
                 "[%s] registered new production model in Hopsworks (validation_score=%.4f)",
@@ -134,7 +133,7 @@ def register_model(
             logger.warning("Hopsworks registry failed for [%s]: %s — falling back to local", name, exc)
 
     # ------------------------------------------------------------------
-    # Local fallback (pickle) — keeps the pipeline runnable without Hopsworks.
+    # Local fallback (joblib) — keeps the pipeline runnable without Hopsworks.
     # ------------------------------------------------------------------
     os.makedirs(LOCAL_MODEL_DIR, exist_ok=True)
     path = os.path.join(LOCAL_MODEL_DIR, f"{name}.pkl")
@@ -143,8 +142,7 @@ def register_model(
     current_score = None
     if os.path.exists(meta_path):
         try:
-            with open(meta_path, "rb") as f:
-                current_score = pickle.load(f).get("score")
+            current_score = joblib.load(meta_path).get("score")
         except Exception:
             current_score = None
 
@@ -155,12 +153,11 @@ def register_model(
         return False
 
     if model_obj is not None:
-        with open(path, "wb") as f:
-            pickle.dump(model_obj, f)
-    with open(meta_path, "wb") as f:
-        pickle.dump(
-            {"score": score, "metric": "validation_score", "higher_is_better": higher_is_better},
-            f,
-        )
+        joblib.dump(model_obj, path, compress=3)
+    joblib.dump(
+        {"score": score, "metric": "validation_score", "higher_is_better": higher_is_better},
+        meta_path,
+        compress=3,
+    )
     logger.info("[%s] saved local model metadata (validation_score=%.4f)", name, score)
     return True

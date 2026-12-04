@@ -19,7 +19,7 @@ import logging
 
 import numpy as np
 import pandas as pd
-from typing import Optional
+from typing import Optional, Sequence
 
 from .base_metric import BaseMetricModel
 
@@ -69,7 +69,7 @@ class PrecipitationMMModel(BaseMetricModel):
 
     def _train_extra_models(self):
         results = []
-        for trainer in (self.train_ridge, self.train_random_forest, self.train_xgboost, self.train_lstm, self.train_sarimax):
+        for trainer in (self.train_ridge, self.train_ridge_polynomial, self.train_random_forest, self.train_random_forest_tuned, self.train_extratrees, self.train_xgboost, self.train_lstm, self.train_sarimax):
             result = trainer()
             if result is not None:
                 results.append(result)
@@ -116,6 +116,14 @@ class RainProbabilityModel(BaseMetricModel):
         result = self.train_random_forest(n_estimators=300, max_depth=12)
         if result is not None:
             results.append(result)
+        # Random Forest with tuned hyperparameters.
+        result = self.train_random_forest_tuned(n_iter=20)
+        if result is not None:
+            results.append(result)
+        # ExtraTrees classifier.
+        result = self.train_extratrees(n_estimators=300, max_depth=12)
+        if result is not None:
+            results.append(result)
         # XGBoost classifier.
         result = self.train_xgboost(n_estimators=300, max_depth=6, learning_rate=0.1)
         if result is not None:
@@ -133,18 +141,46 @@ class RainProbabilityModel(BaseMetricModel):
     # ------------------------------------------------------------------ #
     # Classifier-specific trainers (Ridge + LSTM)                        #
     # ------------------------------------------------------------------ #
-    def _train_ridge_classifier(self) -> Optional[tuple]:
+    def _train_ridge_classifier(
+        self, alphas: Optional[Sequence[float]] = None
+    ) -> Optional[tuple]:
+        """Ridge classifier with cross-validated alpha selection.
+
+        Uses RidgeClassifierCV to pick the best regularisation strength from a
+        grid of alphas. Falls back to a fixed RidgeClassifier if CV fails.
+        """
         try:
-            from sklearn.linear_model import RidgeClassifier  # type: ignore
+            from sklearn.linear_model import RidgeClassifier, RidgeClassifierCV  # type: ignore
         except Exception as exc:
             logger.warning(
                 "[rain_probability] Ridge classifier skipped (scikit-learn unavailable): %s",
                 exc,
             )
             return None
+
+        if alphas is None:
+            alphas = np.logspace(-5, 5, 11).tolist()
+
         Xtr, Xval = self._impute_train_val(self.X_train, self.X_val)
-        model = RidgeClassifier(random_state=42)
-        model.fit(Xtr, self.y_train)
+
+        # Try cross-validated alpha selection first.
+        try:
+            model = RidgeClassifierCV(alphas=list(alphas), cv=5)
+            model.fit(Xtr, self.y_train)
+            chosen_alpha = float(model.alpha_)
+            logger.info(
+                "[rain_probability] RidgeClassifierCV selected alpha=%.6f (from %d candidates)",
+                chosen_alpha, len(alphas),
+            )
+        except Exception as cv_exc:
+            logger.warning(
+                "[rain_probability] RidgeClassifierCV failed (%s) — falling back to fixed RidgeClassifier",
+                cv_exc,
+            )
+            model = RidgeClassifier(random_state=42)
+            model.fit(Xtr, self.y_train)
+            chosen_alpha = 1.0
+
         y_pred = model.predict(Xval)
         y_prob = None
         if hasattr(model, "predict_proba"):
@@ -152,7 +188,9 @@ class RainProbabilityModel(BaseMetricModel):
                 y_prob = model.predict_proba(Xval)[:, 1]
             except Exception:
                 pass
-        return self.eval_classifier("ridge", y_pred, y_prob), model
+        result = self.eval_classifier("ridge", y_pred, y_prob)
+        result.note = f"{result.note} | alpha={chosen_alpha:.6f}"
+        return result, model
 
     def _train_lstm_classifier(
         self, epochs: int = 15, batch_size: int = 64, hidden: int = 32, lookback: int = 24

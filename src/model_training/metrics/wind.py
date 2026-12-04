@@ -64,7 +64,7 @@ class WindSpeedModel(BaseMetricModel):
 
     def _train_extra_models(self):
         results = []
-        for trainer in (self.train_ridge, self.train_random_forest, self.train_xgboost, self.train_lstm, self.train_sarimax):
+        for trainer in (self.train_ridge, self.train_ridge_polynomial, self.train_random_forest, self.train_random_forest_tuned, self.train_extratrees, self.train_xgboost, self.train_lstm, self.train_sarimax):
             result = trainer()
             if result is not None:
                 # result is now (EvalResult, model) tuple
@@ -198,6 +198,81 @@ class WindDirectionModel(BaseMetricModel):
             candidates["random_forest"] = (m_sin, m_cos)
         except Exception as exc:
             logging.getLogger("train_models").warning("[%s] random_forest pair skipped: %s", self.metric_name, exc)
+
+        # --- Random Forest Tuned pair ---
+        try:
+            from sklearn.ensemble import RandomForestRegressor  # type: ignore
+            from sklearn.model_selection import RandomizedSearchCV  # type: ignore
+
+            param_dist = {
+                "n_estimators": [100, 200, 300, 500],
+                "max_depth": [None, 10, 20, 30, 50],
+                "min_samples_split": [2, 5, 10],
+                "min_samples_leaf": [1, 2, 4],
+                "max_features": ["sqrt", "log2", None],
+                "bootstrap": [True, False],
+            }
+
+            base_sin = RandomForestRegressor(random_state=42)
+            cv_sin = RandomizedSearchCV(
+                base_sin, param_dist, n_iter=15, cv=3,
+                scoring="neg_root_mean_squared_error",
+                random_state=42, n_jobs=-1, verbose=0,
+            )
+            cv_sin.fit(Xtr, self.y_sin_train)
+            m_sin_tuned = cv_sin.best_estimator_
+
+            base_cos = RandomForestRegressor(random_state=42)
+            cv_cos = RandomizedSearchCV(
+                base_cos, param_dist, n_iter=15, cv=3,
+                scoring="neg_root_mean_squared_error",
+                random_state=42, n_jobs=-1, verbose=0,
+            )
+            cv_cos.fit(Xtr, self.y_cos_train)
+            m_cos_tuned = cv_cos.best_estimator_
+
+            pred_deg = decode_wind_direction(
+                m_sin_tuned.predict(Xval), m_cos_tuned.predict(Xval)
+            )
+            mae = float(circ_err(pred_deg, true_deg).mean())
+            results.append(
+                EvalResult(
+                    model_name="random_forest_tuned",
+                    rmse=mae,
+                    higher_is_better=False,
+                    note=f"rf_tuned circular MAE={mae:.2f}° | sin_params={cv_sin.best_params_} | cos_params={cv_cos.best_params_}",
+                )
+            )
+            candidates["random_forest_tuned"] = (m_sin_tuned, m_cos_tuned)
+        except Exception as exc:
+            logging.getLogger("train_models").warning("[%s] rf_tuned pair skipped: %s", self.metric_name, exc)
+
+        # --- ExtraTrees pair ---
+        try:
+            from sklearn.ensemble import ExtraTreesRegressor  # type: ignore
+            m_sin = ExtraTreesRegressor(
+                n_estimators=200, max_depth=None, random_state=42
+            )
+            m_sin.fit(Xtr, self.y_sin_train)
+            m_cos = ExtraTreesRegressor(
+                n_estimators=200, max_depth=None, random_state=42
+            )
+            m_cos.fit(Xtr, self.y_cos_train)
+            pred_deg = decode_wind_direction(
+                m_sin.predict(Xval), m_cos.predict(Xval)
+            )
+            mae = float(circ_err(pred_deg, true_deg).mean())
+            results.append(
+                EvalResult(
+                    model_name="extratrees",
+                    rmse=mae,
+                    higher_is_better=False,
+                    note=f"extratrees circular MAE={mae:.2f}°",
+                )
+            )
+            candidates["extratrees"] = (m_sin, m_cos)
+        except Exception as exc:
+            logging.getLogger("train_models").warning("[%s] extratrees pair skipped: %s", self.metric_name, exc)
 
         # --- XGBoost pair (same family for sin and cos) ---
         try:
