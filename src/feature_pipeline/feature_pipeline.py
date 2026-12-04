@@ -134,8 +134,6 @@ def fetch_openmeteo_weather(
                     "temperature_2m",
                     "relative_humidity_2m",
                     "precipitation",
-                    "precipitation_probability",
-                    "rain",
                     "wind_speed_10m",
                     "wind_direction_10m",
                 ],
@@ -150,7 +148,7 @@ def fetch_openmeteo_weather(
                     "temperature_2m",
                     "relative_humidity_2m",
                     "precipitation",
-                    "rain",                    
+                    "precipitation_probability",
                     "wind_speed_10m",
                     "wind_direction_10m",
                 ],
@@ -174,7 +172,7 @@ def fetch_openmeteo_weather(
                 "temperature_2m",
                 "relative_humidity_2m",
                 "precipitation",
-                "rain",
+                "precipitation_probability",
                 "wind_speed_10m",
                 "wind_direction_10m",
             ],
@@ -437,6 +435,21 @@ def _safe_float(val: Any, default: float = np.nan) -> float:
         return default
 
 
+PM25_MAX_VALID = 1000.0  # µg/m³; above this is a sensor fault, not air
+
+
+def clean_pm25(value: Any) -> float:
+    """Return NaN for implausible PM2.5 readings.
+
+    Exactly 0 (or negative) from a low-cost sensor is a dropout, not clean air,
+    and > PM25_MAX_VALID is a sensor fault. NaN is then imputed downstream.
+    """
+    v = _safe_float(value)
+    if np.isnan(v) or v <= 0.0 or v > PM25_MAX_VALID:
+        return np.nan
+    return v
+
+
 def pm25_to_aqi(pm25: float) -> dict:
     """
     Convert PM2.5 concentration to US EPA AQI value and category.
@@ -490,7 +503,8 @@ def impute_feature_values(hist: pd.DataFrame) -> pd.DataFrame:
       * temp_c        -> time-based linear interpolation, then bfill/ffill
       * humidity_pct  -> linear interpolation, clipped 0–100, then bfill/ffill
       * precip_mm     -> zero-fill (missing rain = no rain)
-      * rain_prob_pct -> linear interpolation, then bfill/ffill
+      * rain_prob_pct -> (precipitation_probability) interpolation limited to 6h,
+                         clipped 0-100
       * uv_index      -> interpolate; edge NaNs (likely night) -> 0
       * wind_speed_ms -> linear interpolation, then bfill/ffill
       * wind_dir_deg  -> sin/cos transform -> interpolate -> arctan2 -> %360
@@ -519,8 +533,14 @@ def impute_feature_values(hist: pd.DataFrame) -> pd.DataFrame:
         # Missing rain reading means no rain occurred.
         df["precipitation"] = df["precipitation"].fillna(0.0)
 
-    if "rain" in df.columns:
-        df["rain"] = df["rain"].interpolate(method="time").bfill().ffill()
+    if "precipitation_probability" in df.columns:
+        df["precipitation_probability"] = (
+            df["precipitation_probability"]
+            .interpolate(method="time", limit=6)
+            .ffill(limit=6)
+            .bfill(limit=6)
+            .clip(0.0, 100.0)
+        )
 
     if "uv_index" in df.columns:
         # Interpolate daytime gaps; edge NaNs (likely night) -> 0.
@@ -583,21 +603,22 @@ def build_features(raw: Dict[str, Any]) -> pd.DataFrame:
     temp_c = _safe_float(w_curr.get("temperature_2m"))
     humidity_pct = _safe_float(w_curr.get("relative_humidity_2m"))
     precip_mm = _safe_float(w_curr.get("precipitation"))
-    # rain_prob_pct = _safe_float(w_curr.get("precipitation_probability"))
-    rain_mm = _safe_float(w_curr.get("rain"))
+    # 'current' has no precipitation_probability; it is taken from the hourly
+    # series (current hour) below via the hist fill loop.
+    rain_prob_pct = np.nan
     wind_speed_ms = _safe_float(w_curr.get("wind_speed_10m"))
     wind_dir_deg = _safe_float(w_curr.get("wind_direction_10m"))
 
     om_aq_uv_index = _safe_float(aq_curr.get("uv_index"))
 
-    openaq_pm2_5 = np.nan
+    openaq_pm2_5 = np.nan  # cleaned with clean_pm25() below
 
     try:
         openaq_latest = openaq_data.get("latest", {})
         openaq_hourly = openaq_data.get("hourly", {})
 
         # Extract latest pm25 value from OpenAQ
-        openaq_pm2_5 = _safe_float(openaq_latest.get("pm25"))
+        openaq_pm2_5 = clean_pm25(openaq_latest.get("pm25"))
     except Exception as exc:
         logger.warning(f"OpenAQ parsing warning: {exc}")
 
@@ -617,7 +638,7 @@ def build_features(raw: Dict[str, Any]) -> pd.DataFrame:
         "temp_c": temp_c,
         "humidity_pct": humidity_pct,
         "precip_mm": precip_mm,
-        "rain_prob_pct": rain_mm,
+        "rain_prob_pct": rain_prob_pct,
         "uv_index": om_aq_uv_index,
         "wind_speed_ms": wind_speed_ms,
         "wind_dir_deg": wind_dir_deg,
@@ -636,7 +657,7 @@ def build_features(raw: Dict[str, Any]) -> pd.DataFrame:
         "temperature_2m": w_hourly.get("temperature_2m", [np.nan] * len(times)),
         "relative_humidity_2m": w_hourly.get("relative_humidity_2m", [np.nan] * len(times)),
         "precipitation": w_hourly.get("precipitation", [np.nan] * len(times)),
-        "rain": w_hourly.get("rain", [np.nan] * len(times)),
+        "precipitation_probability": w_hourly.get("precipitation_probability", [np.nan] * len(times)),
         "wind_speed_10m": w_hourly.get("wind_speed_10m", [np.nan] * len(times)),
         "wind_direction_10m": w_hourly.get("wind_direction_10m", [np.nan] * len(times)),
     }).set_index("timestamp")
@@ -654,6 +675,7 @@ def build_features(raw: Dict[str, Any]) -> pd.DataFrame:
                 .dt.floor("h")
             )
 
+            openaq_df["pm25"] = openaq_df["pm25"].map(clean_pm25)
             openaq_df = openaq_df.set_index("timestamp")[["pm25"]]
             # Exact hour-start match onto Open-Meteo's hourly index (same join
             # as history_backfill) — no "nearest" matching, which shifts values.
@@ -689,7 +711,7 @@ def build_features(raw: Dict[str, Any]) -> pd.DataFrame:
             ("temp_c", "temperature_2m"),
             ("humidity_pct", "relative_humidity_2m"),
             ("precip_mm", "precipitation"),
-            ("rain_prob_pct", "rain"),
+            ("rain_prob_pct", "precipitation_probability"),
             ("uv_index", "uv_index"),
             ("wind_speed_ms", "wind_speed_10m"),
             ("wind_dir_deg", "wind_direction_10m"),
@@ -697,6 +719,10 @@ def build_features(raw: Dict[str, Any]) -> pd.DataFrame:
         ]:
             if _hist_col in _last.index and pd.isna(base_row[_col]):
                 base_row[_col] = float(_last[_hist_col])
+
+    if pd.isna(base_row["rain_prob_pct"]):
+        logger.warning("rain_prob_pct unavailable from API and history — using 0.0")
+        base_row["rain_prob_pct"] = 0.0
 
     # Recompute from imputed base_row wind_dir_deg (filled from hourly history).
     wind_dir_rad = (
@@ -1019,7 +1045,7 @@ def _synthesize_raw_from_fallback(
                 "temperature_2m": fb.get("temp_c"),
                 "relative_humidity_2m": fb.get("humidity_pct"),
                 "precipitation": fb.get("precip_mm"),
-                "rain": fb.get("rain_prob_pct"),
+                "rain": fb.get("precip_mm"),
                 "wind_speed_10m": fb.get("wind_speed_ms"),
                 "wind_direction_10m": fb.get("wind_dir_deg"),
             },
@@ -1028,7 +1054,7 @@ def _synthesize_raw_from_fallback(
                 "temperature_2m": [fb.get("temp_c")],
                 "relative_humidity_2m": [fb.get("humidity_pct")],
                 "precipitation": [fb.get("precip_mm")],
-                "rain": [fb.get("rain_prob_pct")],
+                "precipitation_probability": [fb.get("rain_prob_pct")],
                 "wind_speed_10m": [fb.get("wind_speed_ms")],
                 "wind_direction_10m": [fb.get("wind_dir_deg")],
             },

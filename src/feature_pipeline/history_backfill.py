@@ -44,6 +44,7 @@ from feature_pipeline import (
     _request_with_retry,
     pm25_to_aqi,
     save_to_hopsworks,
+    clean_pm25,
     fetch_openmeteo_weather,
     fetch_openmeteo_aqi,
     KARACHI_TZ,
@@ -65,6 +66,9 @@ logger = logging.getLogger("history_backfill")
 # ---------------------------------------------------------------------------
 OM_WEATHER_URL = "https://api.open-meteo.com/v1/forecast"
 OM_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
+# The archive (ERA5) API has no precipitation_probability (returns all null).
+# The Historical Forecast API archives real model probabilities from 2022 on.
+OM_HIST_FORECAST_URL = "https://historical-forecast-api.open-meteo.com/v1/forecast"
 OM_AQ_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 OPENAQ_V3_URL = "https://api.openaq.org/v3"
 
@@ -385,6 +389,61 @@ def fetch_openaq_historical(
     }
 
 
+def fetch_openmeteo_precip_prob_historical(
+    lat: float,
+    lon: float,
+    start_date: str,
+    end_date: str,
+) -> Dict[str, Any]:
+    """Hourly precipitation_probability (%) from the Historical Forecast API.
+
+    Same timezone/hourly grid as the archive weather call, so it can be
+    aligned on the 'time' strings. Returns {} on failure.
+    """
+    params = {
+        "latitude": lat,
+        "longitude": lon,
+        "start_date": start_date,
+        "end_date": end_date,
+        "hourly": ["precipitation_probability"],
+        "timezone": "Asia/Karachi",
+    }
+    try:
+        resp = _request_with_retry("GET", OM_HIST_FORECAST_URL, params=params, timeout=120)
+        data = resp.json()
+        hourly = data.get("hourly", {})
+        vals = pd.Series(hourly.get("precipitation_probability", []), dtype="float64")
+        logger.info(
+            f"Historical Forecast precipitation_probability: {len(vals)} rows, "
+            f"{vals.notna().mean() * 100 if len(vals) else 0:.1f}% non-null"
+        )
+        return data
+    except Exception as exc:
+        logger.error(f"Historical Forecast precipitation_probability fetch failed: {exc}")
+        return {}
+
+
+def _inject_precip_prob(om_weather: Dict[str, Any], prob_data: Dict[str, Any]) -> None:
+    """Align precipitation_probability onto the archive weather hourly block."""
+    hourly = om_weather.get("hourly", {})
+    times = hourly.get("time", [])
+    ph = prob_data.get("hourly", {}) if prob_data else {}
+    if not times or not ph.get("time"):
+        hourly["precipitation_probability"] = [None] * len(times)
+        logger.warning("No precipitation_probability available — rain_prob_pct will be sparse.")
+        return
+    s = pd.Series(ph.get("precipitation_probability", []), index=pd.to_datetime(ph["time"]), dtype="float64")
+    s = s[~s.index.duplicated(keep="last")]
+    aligned = s.reindex(pd.to_datetime(times))
+    coverage = float(aligned.notna().mean())
+    if coverage < 0.5:
+        logger.warning(
+            f"precipitation_probability only {coverage:.0%} populated — "
+            "consider dropping rain_prob_pct from the precipitation models."
+        )
+    hourly["precipitation_probability"] = [None if pd.isna(v) else float(v) for v in aligned]
+
+
 def fetch_all_sources_historical(
     lat: float,
     lon: float,
@@ -400,6 +459,8 @@ def fetch_all_sources_historical(
     dict with keys: "om_weather", "om_aq", "openaq"
     """
     om_weather = fetch_openmeteo_weather(lat, lon, fetch_history_data=True, start_date=start_date, end_date=end_date)
+    prob = fetch_openmeteo_precip_prob_historical(lat, lon, start_date, end_date)
+    _inject_precip_prob(om_weather, prob)
     om_aq = fetch_openmeteo_aqi(lat, lon, fetch_history_data=True, start_date=start_date, end_date=end_date)
     openaq = fetch_openaq_historical(
         api_key=openaq_api_key, start_date=start_date, end_date=end_date
@@ -527,8 +588,7 @@ def build_features_historical(raw: Dict[str, Any]) -> pd.DataFrame:
         "temp_c": w_hourly.get("temperature_2m", [np.nan] * len(times)),
         "humidity_pct": w_hourly.get("relative_humidity_2m", [np.nan] * len(times)),
         "precip_mm": w_hourly.get("precipitation", [np.nan] * len(times)),
-        "rain_prob_pct": w_hourly.get("rain", [np.nan] * len(times)),
-        # "rain_mm": w_hourly.get("rain", [np.nan] * len(times)),
+        "rain_prob_pct": w_hourly.get("precipitation_probability", [np.nan] * len(times)),
         "wind_speed_ms": w_hourly.get("wind_speed_10m", [np.nan] * len(times)),
         "wind_dir_deg": w_hourly.get("wind_direction_10m", [np.nan] * len(times)),
     })
@@ -571,6 +631,14 @@ def build_features_historical(raw: Dict[str, Any]) -> pd.DataFrame:
             df["pm2_5"] = np.nan
     else:
         df["pm2_5"] = np.nan
+
+    # PM2.5 of exactly 0 / negative / > 1000 is a sensor fault, not air quality:
+    # mark as missing so impute_missing_values() fills it (and AQI is not 0).
+    if "pm2_5" in df.columns:
+        n_bad = int(df["pm2_5"].notna().sum() - df["pm2_5"].map(clean_pm25).notna().sum())
+        if n_bad:
+            logger.info(f"Marked {n_bad} implausible PM2.5 readings (<=0 or >1000) as missing")
+        df["pm2_5"] = df["pm2_5"].map(clean_pm25)
 
     # Sort by timestamp
     df = df.sort_values("timestamp").reset_index(drop=True)
@@ -757,13 +825,14 @@ def impute_missing_values(df: pd.DataFrame) -> pd.DataFrame:
       * temp_c        -> time-based linear interpolation
       * humidity_pct  -> linear interpolation, clipped to 0–100
       * precip_mm     -> zero-fill (missing rain = no rain)
-      * rain_prob_pct -> linear interpolation
-      * uv_index      -> interpolate daytime gaps; edge NaNs (likely night) -> 0
+      * rain_prob_pct -> interpolation limited to 6h, clipped 0-100; longer
+                         gaps left NaN (then 0.0 with a warning)
+      * uv_index      -> night (hour <6 or >=19) forced to 0; daytime gaps interpolated
       * wind_speed_ms -> linear interpolation
       * wind_dir_deg  -> sin/cos transform -> interpolate -> convert back
                          (avoids averaging 350° and 10° into 180°)
-      * pm2_5         -> linear interpolation limited to 6-hour gaps;
-                         longer gaps stay NaN
+      * pm2_5         -> linear interpolation for gaps <= 6h; longer gaps ->
+                         causal 30-day hour/day-of-week median, then ffill
 
     """
     df = df.copy()
@@ -793,13 +862,24 @@ def impute_missing_values(df: pd.DataFrame) -> pd.DataFrame:
     # rain_prob_pct: linear interpolation
     # ------------------------------------------------------------------
     if "rain_prob_pct" in df.columns:
-        df["rain_prob_pct"] = df["rain_prob_pct"].interpolate(method="time").bfill().ffill()
+        df["rain_prob_pct"] = (
+            df["rain_prob_pct"].interpolate(method="time", limit=6).ffill(limit=6).clip(0.0, 100.0)
+        )
+        n_left = int(df["rain_prob_pct"].isna().sum())
+        if n_left:
+            logger.warning(f"rain_prob_pct: {n_left} rows still missing after limited interpolation — set to 0.0")
+            df["rain_prob_pct"] = df["rain_prob_pct"].fillna(0.0)
 
     # ------------------------------------------------------------------
     # uv_index: interpolate daytime gaps; edge NaNs (likely night) -> 0
     # ------------------------------------------------------------------
     if "uv_index" in df.columns:
-        df["uv_index"] = df["uv_index"].interpolate(method="time").fillna(0.0)
+        # UV is strictly 0 between sunset and sunrise: zero-fill night NaNs first
+        # (Karachi daylight window ~06:00-19:00), then interpolate daytime gaps only.
+        _is_night = (df.index.hour < 6) | (df.index.hour >= 19)
+        df.loc[_is_night & df["uv_index"].isna(), "uv_index"] = 0.0
+        df["uv_index"] = df["uv_index"].interpolate(method="time", limit_area="inside").fillna(0.0)
+        df.loc[_is_night, "uv_index"] = 0.0
 
     # ------------------------------------------------------------------
     # wind_speed_ms: linear interpolation
@@ -834,9 +914,21 @@ def impute_missing_values(df: pd.DataFrame) -> pd.DataFrame:
         df["_hour"] = df.index.hour
         df["_dow"] = df.index.dayofweek
 
+        # Reference for the median fallback = real observations only
         ref = df[df["pm2_5"].notna()][["pm2_5", "_hour", "_dow"]].copy()
         grouped = ref.groupby(["_hour", "_dow"])
 
+        # Step 1: linear (time) interpolation, but ONLY for short gaps (<= 6h).
+        # pandas' limit= would partially fill long gaps, so mask them back out.
+        MAX_LINEAR_GAP_H = 6
+        _was_na = df["pm2_5"].isna()
+        _run_id = (~_was_na).cumsum()
+        _gap_len = _was_na.groupby(_run_id).transform("sum")
+        _interp = df["pm2_5"].interpolate(method="time", limit_area="inside")
+        _fill_short = _was_na & (_gap_len <= MAX_LINEAR_GAP_H)
+        df.loc[_fill_short, "pm2_5"] = _interp[_fill_short]
+
+        # Step 2: remaining (long) gaps -> hour/day-of-week historical median
         window = pd.Timedelta(days=30)
         missing_mask = df["pm2_5"].isna()
 

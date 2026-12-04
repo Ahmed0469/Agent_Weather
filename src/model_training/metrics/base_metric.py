@@ -1,0 +1,545 @@
+"""
+Base class for per-metric weather forecasting models.
+
+Provides the shared machinery every metric model needs:
+  * the common cyclical/temporal feature set used by ALL models
+  * a time-based (no-shuffle) 80/20 train/validation split
+  * targets built with a 24-hour-ahead shift; the last 24 rows (no target yet)
+    are dropped from training
+  * a naive baseline: the value observed 24h ago (== current observation)
+  * regression evaluation (RMSE, MAE, R²) and classification evaluation
+    (ROC-AUC, F1, Brier, accuracy), each compared against the naive baseline
+  * optional model trainers for scikit-learn (Ridge, Random Forest),
+    TensorFlow/Keras (LSTM) and statsmodels (SARIMAX). Each is guarded so a
+    missing optional library is skipped with a warning rather than a crash.
+
+Every concrete metric class inherits from BaseMetricModel, receives the full
+dataset (as prepared by train_models) in its constructor, and declares only the
+features relevant to that metric.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from dataclasses import dataclass
+from typing import Optional, Sequence
+
+import numpy as np
+import pandas as pd
+
+logger = logging.getLogger("base_metric")
+
+# Features common to ALL models.
+COMMON_FEATURES = ["hour_sin", "hour_cos", "month_sin", "month_cos", "is_weekend"]
+
+# Raw columns that must never be fed to ML / LSTM models: their cyclical
+# equivalents (sin/cos) replace them.
+FORBIDDEN_RAW_FEATURES = {"hour", "month", "wind_dir_deg"}
+
+FORECAST_HORIZON_HOURS = 24
+
+
+@dataclass
+class EvalResult:
+    model_name: str
+    accuracy: Optional[float] = None
+    rmse: Optional[float] = None
+    mae: Optional[float] = None
+    r2: Optional[float] = None
+    roc_auc: Optional[float] = None
+    f1: Optional[float] = None
+    brier_score: Optional[float] = None
+    higher_is_better: bool = False
+    note: str = ""
+
+    def primary_score(self) -> Optional[float]:
+        """Score used to pick the best model.
+
+        Classifiers: ROC-AUC (handles imbalance), then F1.
+        Regressors: RMSE (lower is better)."""
+        for v in (self.roc_auc, self.f1):
+            if v is not None and not pd.isna(v):
+                return v
+        if self.accuracy is not None:
+            return self.accuracy
+        return self.rmse
+
+
+class BaseMetricModel:
+    def __init__(
+        self,
+        df: pd.DataFrame,
+        target_col: str,
+        feature_cols: Sequence[str],
+        metric_name: str,
+        is_classifier: bool = False,
+        source_col: Optional[str] = None,
+        train_frac: float = 0.8,
+    ):
+        self.df = df.reset_index(drop=True).copy()
+        self.metric_name = metric_name
+        self.target_col = target_col
+        self.is_classifier = is_classifier
+        self.source_col = source_col or target_col
+        self.train_frac = train_frac
+
+        if target_col not in self.df.columns:
+            raise ValueError(f"[{metric_name}] target column '{target_col}' not in dataset")
+
+        self.feature_cols = self._build_feature_cols(list(feature_cols))
+        self._split()
+
+        # Standardisation statistics (train only) used by linear / DL models.
+        self._fit_standardiser()
+
+    # ------------------------------------------------------------------ #
+    # Feature selection
+    # ------------------------------------------------------------------ #
+    def _build_feature_cols(self, feature_cols: Sequence[str]) -> list[str]:
+        merged = list(COMMON_FEATURES) + [c for c in feature_cols if c not in COMMON_FEATURES]
+        out: list[str] = []
+        seen: set[str] = set()
+        for c in merged:
+            if c in seen or c in FORBIDDEN_RAW_FEATURES:
+                continue
+            seen.add(c)
+            if c in self.df.columns:
+                out.append(c)
+            else:
+                logger.warning("[%s] feature '%s' missing from dataset — skipped", self.metric_name, c)
+        if not out:
+            raise ValueError(f"[{self.metric_name}] no valid features remain after filtering")
+        return out
+
+    # ------------------------------------------------------------------ #
+    # Train / validation split (time-based, no shuffling)
+    # ------------------------------------------------------------------ #
+    def _split(self) -> None:
+        df = self.df.loc[self.df[self.target_col].notna()].reset_index(drop=True)
+        if df.empty:
+            raise ValueError(f"[{self.metric_name}] no rows with a valid target")
+
+        X = df[self.feature_cols].astype(float).to_numpy()
+        y = df[self.target_col].astype(float).to_numpy()
+        naive = df[self.source_col].astype(float).to_numpy()
+
+        n = len(X)
+        n_train = max(1, int(math.floor(n * self.train_frac)))
+        self.X_train, self.X_val = X[:n_train], X[n_train:]
+        self.y_train, self.y_val = y[:n_train], y[n_train:]
+        self.naive_train, self.naive_val = naive[:n_train], naive[n_train:]
+        self.n_train, self.n_val = n_train, n - n_train
+
+        logger.info(
+            "[%s] time-based split train=%d val=%d features=%s",
+            self.metric_name, self.n_train, self.n_val, self.feature_cols,
+        )
+
+    def _fit_standardiser(self) -> None:
+        # Impute NaN first using train-only statistics (median per column),
+        # otherwise rolling-std/diff NaNs poison the mean/std and crash
+        # linear / DL models downstream.
+        med = np.nanmedian(self.X_train, axis=0)
+        med = np.where(np.isfinite(med), med, 0.0)
+        self._impute_med = med
+        X_train_clean = np.where(
+            np.isfinite(self.X_train), self.X_train, np.broadcast_to(med, self.X_train.shape)
+        )
+        self._x_mean = X_train_clean.mean(axis=0)
+        self._x_std = X_train_clean.std(axis=0)
+        self._x_std = np.where(self._x_std == 0.0, 1.0, self._x_std)
+
+    def _standardise(self, X: np.ndarray) -> np.ndarray:
+        X = np.where(np.isfinite(X), X, np.broadcast_to(getattr(self, "_impute_med", 0.0), X.shape))
+        return (X - self._x_mean) / self._x_std
+
+    # ------------------------------------------------------------------ #
+    # Feature imputation safety (train statistics only — no leakage)
+    # ------------------------------------------------------------------ #
+    def _impute_train_val(self, X_train: np.ndarray, X_val: np.ndarray):
+        med = np.nanmedian(X_train, axis=0)
+        med = np.where(np.isfinite(med), med, 0.0)
+        X_train = np.where(np.isfinite(X_train), X_train, np.broadcast_to(med, X_train.shape))
+        X_val = np.where(np.isfinite(X_val), X_val, np.broadcast_to(med, X_val.shape))
+        return X_train, X_val
+    # ------------------------------------------------------------------ #
+    # Evaluation
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def regression_scores(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
+        y_true = np.asarray(y_true, dtype=float)
+        y_pred = np.asarray(y_pred, dtype=float)
+        mask = np.isfinite(y_true) & np.isfinite(y_pred)
+        if not mask.any():
+            return {"rmse": np.nan, "mae": np.nan, "r2": np.nan}
+        yt, yp = y_true[mask], y_pred[mask]
+        rmse = float(np.sqrt(np.mean((yt - yp) ** 2)))
+        mae = float(np.mean(np.abs(yt - yp)))
+        ss_res = float(np.sum((yt - yp) ** 2))
+        ss_tot = float(np.sum((yt - yt.mean()) ** 2))
+        r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 0.0 else np.nan
+        return {"rmse": rmse, "mae": mae, "r2": r2}
+
+    def naive_scores(self, naive: Optional[np.ndarray] = None) -> dict:
+        nv = self.naive_val if naive is None else np.asarray(naive, dtype=float)
+        return self.regression_scores(self.y_val, nv)
+
+    def eval_regressor(
+        self,
+        name: str,
+        y_pred: np.ndarray,
+        naive: Optional[np.ndarray] = None,
+    ) -> EvalResult:
+        m = self.regression_scores(self.y_val, y_pred)
+        n = self.naive_scores(naive)
+        imp = ((n["rmse"] - m["rmse"]) / n["rmse"] * 100.0) if n["rmse"] else np.nan
+        return EvalResult(
+            model_name=name,
+            rmse=m["rmse"],
+            mae=m["mae"],
+            r2=m["r2"],
+            higher_is_better=False,
+            note=(
+                f"naive RMSE={n['rmse']:.4f}, MAE={n['mae']:.4f}, R²={n['r2']:.4f} | "
+                f"RMSE change vs naive={imp:.2f}%"
+            ),
+        )
+
+    def eval_classifier(
+        self,
+        name: str,
+        y_pred: np.ndarray,
+        y_prob: Optional[np.ndarray] = None,
+    ) -> EvalResult:
+        y_true = self.y_val.astype(int)
+        accuracy = float(np.mean(y_pred == y_true))
+        roc_auc = np.nan
+        f1 = np.nan
+        brier = np.nan
+        if y_prob is not None and np.unique(y_true).size > 1:
+            try:
+                from sklearn.metrics import roc_auc_score, f1_score, brier_score_loss  # type: ignore
+
+                roc_auc = float(roc_auc_score(y_true, y_prob))
+                f1 = float(f1_score(y_true, y_pred, zero_division=0))
+                brier = float(brier_score_loss(y_true, y_prob))
+            except Exception:
+                pass
+        # Naive: "is it raining now?" (source_col > 0) -> predict rain in 24h.
+        naive_pred = (self.naive_val > 0).astype(int)
+        naive_prob = (self.naive_val > 0).astype(float)
+        naive_acc = float(np.mean(naive_pred == y_true))
+        naive_auc = np.nan
+        if np.unique(y_true).size > 1:
+            try:
+                from sklearn.metrics import roc_auc_score  # type: ignore
+
+                naive_auc = float(roc_auc_score(y_true, naive_prob))
+            except Exception:
+                pass
+        return EvalResult(
+            model_name=name,
+            accuracy=accuracy,
+            roc_auc=roc_auc,
+            f1=f1,
+            brier_score=brier,
+            higher_is_better=True,
+            note=(
+                f"naive acc={naive_acc:.4f}, naive roc_auc="
+                f"{naive_auc:.4f}"
+            ),
+        )
+
+    # ------------------------------------------------------------------ #
+    # Model trainers (each returns EvalResult or None if its lib is missing)
+    # ------------------------------------------------------------------ #
+    def train_naive(self) -> tuple[EvalResult, None]:
+        """Baseline: the value observed 24h ago (== current observation).
+
+        For classifiers: "is it raining now?" (source_col > 0).
+        """
+        if self.is_classifier:
+            naive_pred = (self.naive_val > 0).astype(int)
+            naive_prob = (self.naive_val > 0).astype(float)
+            return self.eval_classifier("naive", naive_pred, naive_prob), None
+        return self.eval_regressor("naive (t-24h)", self.naive_val), None
+    def train_ridge(self, alpha: float = 1.0) -> Optional[tuple[EvalResult, object]]:
+        try:
+            from sklearn.linear_model import Ridge  # type: ignore
+        except Exception as exc:
+            logger.warning("[%s] Ridge skipped (scikit-learn unavailable): %s", self.metric_name, exc)
+            return None
+        Xtr, Xval = self._impute_train_val(self.X_train, self.X_val)
+        model = Ridge(alpha=alpha, random_state=42)
+        model.fit(self._standardise(Xtr), self.y_train)
+        y_pred = model.predict(self._standardise(Xval))
+        return self.eval_regressor("ridge", y_pred), model
+
+    def train_random_forest(
+        self, n_estimators: int = 200, max_depth: Optional[int] = 10
+    ) -> Optional[tuple[EvalResult, object]]:
+        try:
+            from sklearn.ensemble import RandomForestRegressor, RandomForestClassifier  # type: ignore
+        except Exception as exc:
+            logger.warning(
+                "[%s] Random Forest skipped (scikit-learn unavailable): %s", self.metric_name, exc
+            )
+            return None
+        Xtr, Xval = self._impute_train_val(self.X_train, self.X_val)
+        if self.is_classifier:
+            model = RandomForestClassifier(
+                n_estimators=n_estimators,
+                max_depth=max_depth,
+                random_state=42,
+                class_weight="balanced",
+            )
+            model.fit(Xtr, self.y_train.astype(int))
+            y_pred = model.predict(Xval)
+            y_prob = None
+            if len(model.classes_) > 1:
+                y_prob = model.predict_proba(Xval)[:, 1]
+            return self.eval_classifier("random_forest", y_pred, y_prob), model
+        model = RandomForestRegressor(
+            n_estimators=n_estimators, max_depth=max_depth, random_state=42
+        )
+        model.fit(Xtr, self.y_train)
+        y_pred = model.predict(Xval)
+        return self.eval_regressor("random_forest", y_pred), model
+
+    def train_lstm(
+        self, epochs: int = 15, batch_size: int = 64, hidden: int = 32, lookback: int = 24
+    ) -> Optional[tuple[EvalResult, object]]:
+        try:
+            import tensorflow as tf  # type: ignore
+            from tensorflow import keras  # type: ignore
+        except Exception as exc:
+            logger.warning("[%s] LSTM skipped (TensorFlow unavailable): %s", self.metric_name, exc)
+            return None
+        try:
+            Xtr, Xval = self._impute_train_val(self.X_train, self.X_val)
+            n_features = Xtr.shape[1]
+            Xtr_s, Xval_s = self._standardise(Xtr), self._standardise(Xval)
+
+            def windows(X: np.ndarray, start: int) -> np.ndarray:
+                """Sequence i = rows [i-lookback+1 .. i], zero-padded at the very start."""
+                pad = np.zeros((lookback - 1, n_features))
+                Xp = np.vstack([pad, X])
+                idx = np.arange(start, len(X))[:, None] + np.arange(lookback)[None, :]
+                return Xp[idx]
+
+            Xtr3 = windows(Xtr_s, 0)
+            # Validation windows need the last (lookback-1) train rows as context.
+            Xval3 = windows(np.vstack([Xtr_s[-(lookback - 1):], Xval_s]), lookback - 1)[: len(Xval_s)] \
+                if lookback > 1 else windows(Xval_s, 0)
+
+            # Inner chronological split of TRAIN for early stopping (keeps the
+            # real validation set untouched).
+            n_inner = max(1, int(len(Xtr3) * 0.1))
+            X_fit, y_fit = Xtr3[:-n_inner], self.y_train[:-n_inner]
+            X_inner, y_inner = Xtr3[-n_inner:], self.y_train[-n_inner:]
+
+            inputs = keras.Input(shape=(lookback, n_features))
+            x = keras.layers.LSTM(hidden)(inputs)
+            outputs = keras.layers.Dense(1)(x)
+            model = keras.Model(inputs, outputs)
+            model.compile(optimizer=keras.optimizers.Adam(learning_rate=1e-3), loss="mse")
+            early = keras.callbacks.EarlyStopping(
+                monitor="val_loss", patience=3, restore_best_weights=True
+            )
+            model.fit(
+                X_fit,
+                y_fit,
+                validation_data=(X_inner, y_inner),
+                epochs=epochs,
+                batch_size=batch_size,
+                shuffle=False,
+                verbose=0,
+                callbacks=[early],
+            )
+            y_pred = model.predict(Xval3, verbose=0).ravel()
+            tf.keras.backend.clear_session()
+            return self.eval_regressor("lstm", y_pred), model
+        except Exception as exc:
+            logger.warning("[%s] LSTM failed: %s", self.metric_name, exc)
+            return None
+
+    def train_xgboost(
+        self, n_estimators: int = 200, max_depth: Optional[int] = 6, learning_rate: float = 0.1
+    ) -> Optional[tuple[EvalResult, object]]:
+        """XGBoost regressor or classifier depending on self.is_classifier."""
+        try:
+            from xgboost import XGBRegressor, XGBClassifier  # type: ignore
+        except Exception as exc:
+            logger.warning(
+                "[%s] XGBoost skipped (xgboost unavailable): %s", self.metric_name, exc
+            )
+            return None
+        Xtr, Xval = self._impute_train_val(self.X_train, self.X_val)
+        if self.is_classifier:
+            model = XGBClassifier(
+                n_estimators=n_estimators,
+                max_depth=max_depth,
+                learning_rate=learning_rate,
+                random_state=42,
+            )
+            model.fit(Xtr, self.y_train.astype(int))
+            y_pred = model.predict(Xval)
+            y_prob = None
+            if hasattr(model, "predict_proba"):
+                try:
+                    y_prob = model.predict_proba(Xval)[:, 1]
+                except Exception:
+                    pass
+            return self.eval_classifier("xgboost", y_pred, y_prob), model
+        model = XGBRegressor(
+            n_estimators=n_estimators,
+            max_depth=max_depth,
+            learning_rate=learning_rate,
+            random_state=42,
+        )
+        model.fit(Xtr, self.y_train)
+        y_pred = model.predict(Xval)
+        return self.eval_regressor("xgboost", y_pred), model
+
+    def train_sarimax(
+        self, order=(2, 1, 0), seasonal_order=(1, 0, 0, 24), step: int = 24
+    ) -> Optional[tuple[EvalResult, object]]:
+        try:
+            from statsmodels.tsa.statespace.sarimax import SARIMAX  # type: ignore
+        except Exception as exc:
+            logger.warning("[%s] SARIMAX skipped (statsmodels unavailable): %s", self.metric_name, exc)
+            return None
+        try:
+            Xtr, Xval = self._impute_train_val(self.X_train, self.X_val)
+            Xtr_s, Xval_s = self._standardise(Xtr), self._standardise(Xval)
+            model = SARIMAX(
+                self.y_train,
+                exog=Xtr_s,
+                order=order,
+                seasonal_order=seasonal_order,
+                enforce_stationarity=False,
+                enforce_invertibility=False,
+            )
+            res = model.fit(disp=False)
+            # Rolling forecast: predict `step` hours, then feed the actuals back
+            # into the state (no refit) so the forecast never drifts from one
+            # fixed state across the whole validation block.
+            preds = []
+            for i in range(0, len(self.y_val), step):
+                xb, yb = Xval_s[i:i + step], self.y_val[i:i + step]
+                preds.append(np.asarray(res.forecast(steps=len(yb), exog=xb), dtype=float))
+                res = res.append(yb, exog=xb, refit=False)
+            y_pred = np.concatenate(preds)
+            return self.eval_regressor("sarimax", y_pred), res
+        except Exception as exc:
+            logger.warning("[%s] SARIMAX fit failed: %s", self.metric_name, exc)
+            return None
+
+    # ------------------------------------------------------------------ #
+    # Orchestration
+    # ------------------------------------------------------------------ #
+    def run(self) -> list[EvalResult]:
+        """Train the naive baseline plus every available model family,
+        log results, and register the best model if it beats the baseline."""
+        naive_result = self.train_naive()
+        model_objs: dict[str, Optional[object]] = {}
+
+        if isinstance(naive_result, list):
+            results: list[EvalResult] = []
+            for r in naive_result:
+                if isinstance(r, tuple):
+                    results.append(r[0])
+                    if r[1] is not None:
+                        model_objs[r[0].model_name] = r[1]
+                else:
+                    results.append(r)
+        else:
+            # train_naive now returns (EvalResult, None)
+            results = [naive_result[0]]
+
+        extra = self._train_extra_models()
+        for r in extra:
+            if isinstance(r, tuple):
+                results.append(r[0])
+                if r[1] is not None:
+                    model_objs[r[0].model_name] = r[1]
+            else:
+                results.append(r)
+
+        self._log_results(results)
+        best = self._select_best(results)
+        if best is not None:
+            self._register_best(results, best, model_objs.get(best.model_name))
+        return results
+
+    def _train_extra_models(self) -> list[EvalResult]:
+        """Subclasses override to select the model families for that metric."""
+        return []
+
+    def _select_best(self, results: list[EvalResult]) -> Optional[EvalResult]:
+        non_naive = [r for r in results if not r.model_name.startswith("naive")]
+        if not non_naive:
+            return None
+        if self.is_classifier:
+            return max(
+                non_naive,
+                key=lambda r: r.primary_score() if r.primary_score() is not None else -np.inf,
+            )
+        return min(
+            non_naive, key=lambda r: r.primary_score() if r.primary_score() is not None else np.inf
+        )
+
+    def _register_best(
+        self, results: list[EvalResult], best: EvalResult, model_obj: Optional[object] = None
+    ) -> None:
+        from model_training.registry import register_model
+
+        naive = next((r for r in results if r.model_name.startswith("naive")), None)
+        if self.is_classifier:
+            b_s, n_s = best.primary_score(), (naive.primary_score() if naive else None)
+            better = naive is None or n_s is None or pd.isna(n_s) or (
+                b_s is not None and not pd.isna(b_s) and b_s > n_s
+            )
+        else:
+            better = naive is None or (
+                (best.rmse if best.rmse is not None else np.inf)
+                < (naive.rmse if naive.rmse is not None else np.inf)
+            )
+        if not better:
+            logger.info(
+                "[%s] best model %s not better than naive — not registering",
+                self.metric_name,
+                best.model_name,
+            )
+            return
+        register_model(
+            metric_name=self.metric_name,
+            model_obj=model_obj,
+            score=(best.primary_score() if self.is_classifier else best.rmse),
+            higher_is_better=self.is_classifier,
+            model_name=f"{self.metric_name}_model",
+        )
+
+    def _log_results(self, results: list[EvalResult]) -> None:
+        logger.info("=== %s evaluation (validation) ===", self.metric_name.upper())
+        for r in results:
+            if r.accuracy is not None:
+                logger.info(
+                    "  %-18s acc=%.4f roc_auc=%s f1=%s brier=%s %s",
+                    r.model_name,
+                    r.accuracy,
+                    (f"{r.roc_auc:.4f}" if pd.notna(r.roc_auc) else "nan"),
+                    (f"{r.f1:.4f}" if pd.notna(r.f1) else "nan"),
+                    (f"{r.brier_score:.4f}" if pd.notna(r.brier_score) else "nan"),
+                    r.note,
+                )
+            else:
+                logger.info(
+                    "  %-18s rmse=%s mae=%s r2=%s %s",
+                    r.model_name,
+                    (f"{r.rmse:.4f}" if pd.notna(r.rmse) else "nan"),
+                    (f"{r.mae:.4f}" if pd.notna(r.mae) else "nan"),
+                    (f"{r.r2:.4f}" if pd.notna(r.r2) else "nan"),
+                    r.note,
+                )
