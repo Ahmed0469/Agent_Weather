@@ -61,16 +61,30 @@ def _hopsworks_project():
         return None
 
 
-def _read_current_score(project, name: str) -> Optional[float]:
-    """Best-effort read of the production model's validation score."""
+def _read_current_score(
+    project, name: str, higher_is_better: bool = False
+) -> Optional[float]:
+    """Best-effort read of the production model's validation score.
+
+    Uses ``get_best_model`` so the incumbent is the best registered version
+    (by validation_score), not just version 1. Direction is "min" for
+    regressors (lower RMSE is better) and "max" for classifiers (higher
+    ROC-AUC is better, e.g. rain).
+    """
     try:
         mr = project.get_model_registry()
         try:
-            model = mr.get_model(name)
+            model = mr.get_best_model(
+                name, "validation_score", "max" if higher_is_better else "min"
+            )
         except Exception:
             model = None
         if model is not None:
-            metrics = getattr(model, "metrics", None) or {}
+            metrics = (
+                getattr(model, "training_metrics", None)
+                or getattr(model, "metrics", None)
+                or {}
+            )
             return metrics.get("validation_score")
     except Exception as exc:
         logger.debug("could not read current Hopsworks model score: %s", exc)
@@ -83,6 +97,7 @@ def register_model(
     score: float = np.nan,
     higher_is_better: bool = False,
     model_name: Optional[str] = None,
+    scaler_state: Optional[dict] = None,
 ) -> bool:
     """
     Register a trained model, replacing production only if it beats the current
@@ -93,6 +108,10 @@ def register_model(
     persisted. This keeps the training pipeline runnable even when the fitted
     model objects are not kept in memory.
 
+    ``scaler_state`` (imputation medians, standardisation mean/std, feature
+    columns) is persisted alongside the model so inference can rebuild exactly
+    the scaled inputs the model was trained on.
+
     Returns True if a new model version was produced, False if the incumbent
     was retained.
     """
@@ -102,7 +121,7 @@ def register_model(
     project = _hopsworks_project()
     if project is not None:
         try:
-            current_score = _read_current_score(project, name)
+            current_score = _read_current_score(project, name, higher_is_better)
             if not _is_better(score, current_score, higher_is_better):
                 logger.info(
                     "[%s] not better than production (current=%s, new=%.4f) — keeping production model",
@@ -119,10 +138,16 @@ def register_model(
             if model_obj is not None:
                 # Hopsworks Model.save() expects a directory path, not the model
                 # object itself. Serialize the model to a temp directory and
-                # register that path so the model is actually stored.
+                # register that path so the model is actually stored. Persist
+                # the scaler / imputation state together with the model so
+                # inference can rebuild exactly the scaled training inputs.
                 with tempfile.TemporaryDirectory() as tmpdir:
                     model_path = os.path.join(tmpdir, "model.pkl")
-                    joblib.dump(model_obj, model_path, compress=3)
+                    joblib.dump(
+                        {"model": model_obj, "scaler": scaler_state},
+                        model_path,
+                        compress=3,
+                    )
                     model_ref.save(tmpdir)
             logger.info(
                 "[%s] registered new production model in Hopsworks (validation_score=%.4f)",
@@ -153,9 +178,16 @@ def register_model(
         return False
 
     if model_obj is not None:
-        joblib.dump(model_obj, path, compress=3)
+        joblib.dump(
+            {"model": model_obj, "scaler": scaler_state}, path, compress=3
+        )
     joblib.dump(
-        {"score": score, "metric": "validation_score", "higher_is_better": higher_is_better},
+        {
+            "score": score,
+            "metric": "validation_score",
+            "higher_is_better": higher_is_better,
+            "scaler": scaler_state,
+        },
         meta_path,
         compress=3,
     )

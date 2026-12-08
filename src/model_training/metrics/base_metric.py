@@ -3,7 +3,7 @@ Base class for per-metric weather forecasting models.
 
 Provides the shared machinery every metric model needs:
   * the common cyclical/temporal feature set used by ALL models
-  * a time-based (no-shuffle) 80/20 train/validation split
+  * a time-based (no-shuffle) split with a 24-hour target-horizon gap
   * targets built with a 24-hour-ahead shift; the last 24 rows (no target yet)
     are dropped from training
   * a naive baseline: the value observed 24h ago (== current observation)
@@ -38,6 +38,30 @@ COMMON_FEATURES = ["hour_sin", "hour_cos", "month_sin", "month_cos", "is_weekend
 FORBIDDEN_RAW_FEATURES = {"hour", "month", "wind_dir_deg"}
 
 FORECAST_HORIZON_HOURS = 24
+
+
+def _time_series_split(n_splits: int = 5):
+    from sklearn.model_selection import TimeSeriesSplit  # type: ignore
+
+    return TimeSeriesSplit(n_splits=n_splits, gap=FORECAST_HORIZON_HOURS)
+
+
+def forecast_sarimax(bundle: dict, X: np.ndarray) -> np.ndarray:
+    """Forecast from a registered SARIMAX bundle using raw feature values."""
+    X = np.asarray(X, dtype=float)
+    if X.ndim == 1:
+        X = X.reshape(1, -1)
+    if X.ndim != 2 or X.shape[1] != len(bundle["feature_cols"]):
+        raise ValueError("X must have one column for each SARIMAX feature")
+    if not len(X):
+        return np.empty(0, dtype=float)
+
+    X = np.where(np.isfinite(X), X, np.broadcast_to(bundle["impute_med"], X.shape))
+    X = (X - bundle["x_mean"]) / bundle["x_std"]
+    return np.asarray(
+        bundle["results"].forecast(steps=len(X), exog=X),
+        dtype=float,
+    )
 
 
 @dataclass
@@ -116,20 +140,30 @@ class BaseMetricModel:
     # Train / validation split (time-based, no shuffling)
     # ------------------------------------------------------------------ #
     def _split(self) -> None:
-        df = self.df.loc[self.df[self.target_col].notna()].reset_index(drop=True)
-        if df.empty:
+        if not self.df[self.target_col].notna().any():
             raise ValueError(f"[{self.metric_name}] no rows with a valid target")
 
-        X = df[self.feature_cols].astype(float).to_numpy()
-        y = df[self.target_col].astype(float).to_numpy()
-        naive = df[self.source_col].astype(float).to_numpy()
+        n_rows = len(self.df)
+        split_at = int(math.floor(n_rows * self.train_frac))
+        # Training labels must be observed before the first validation feature.
+        val_start = split_at + FORECAST_HORIZON_HOURS
+        row_indices = np.arange(n_rows)
+        valid_target = self.df[self.target_col].notna().to_numpy()
+        self.train_row_indices = np.flatnonzero(valid_target & (row_indices < split_at))
+        self.val_row_indices = np.flatnonzero(valid_target & (row_indices >= val_start))
+        if not len(self.train_row_indices) or not len(self.val_row_indices):
+            raise ValueError(
+                f"[{self.metric_name}] insufficient rows for a train/validation split "
+                f"with a {FORECAST_HORIZON_HOURS}-hour target gap"
+            )
 
-        n = len(X)
-        n_train = max(1, int(math.floor(n * self.train_frac)))
-        self.X_train, self.X_val = X[:n_train], X[n_train:]
-        self.y_train, self.y_val = y[:n_train], y[n_train:]
-        self.naive_train, self.naive_val = naive[:n_train], naive[n_train:]
-        self.n_train, self.n_val = n_train, n - n_train
+        self.X_train = self.df.iloc[self.train_row_indices][self.feature_cols].astype(float).to_numpy()
+        self.X_val = self.df.iloc[self.val_row_indices][self.feature_cols].astype(float).to_numpy()
+        self.y_train = self.df.iloc[self.train_row_indices][self.target_col].astype(float).to_numpy()
+        self.y_val = self.df.iloc[self.val_row_indices][self.target_col].astype(float).to_numpy()
+        self.naive_train = self.df.iloc[self.train_row_indices][self.source_col].astype(float).to_numpy()
+        self.naive_val = self.df.iloc[self.val_row_indices][self.source_col].astype(float).to_numpy()
+        self.n_train, self.n_val = len(self.train_row_indices), len(self.val_row_indices)
 
         logger.info(
             "[%s] time-based split train=%d val=%d features=%s",
@@ -275,6 +309,7 @@ class BaseMetricModel:
         """
         try:
             from sklearn.linear_model import Ridge, RidgeCV  # type: ignore
+            from sklearn.model_selection import TimeSeriesSplit  # type: ignore
         except Exception as exc:
             logger.warning("[%s] Ridge skipped (scikit-learn unavailable): %s", self.metric_name, exc)
             return None
@@ -288,7 +323,10 @@ class BaseMetricModel:
 
         # Try cross-validated alpha selection first.
         try:
-            model = RidgeCV(alphas=list(alphas), cv=5)
+            model = RidgeCV(
+                alphas=list(alphas),
+                cv=TimeSeriesSplit(n_splits=5, gap=FORECAST_HORIZON_HOURS),
+            )
             model.fit(Xtr_std, self.y_train)
             chosen_alpha = float(model.alpha_)
             logger.info(
@@ -324,6 +362,7 @@ class BaseMetricModel:
         """
         try:
             from sklearn.linear_model import Ridge, RidgeCV  # type: ignore
+            from sklearn.model_selection import TimeSeriesSplit  # type: ignore
             from sklearn.preprocessing import PolynomialFeatures  # type: ignore
         except Exception as exc:
             logger.warning(
@@ -357,7 +396,10 @@ class BaseMetricModel:
         Xval_std = (Xval_poly - x_mean) / x_std
 
         try:
-            model = RidgeCV(alphas=list(alphas), cv=5)
+            model = RidgeCV(
+                alphas=list(alphas),
+                cv=TimeSeriesSplit(n_splits=5, gap=FORECAST_HORIZON_HOURS),
+            )
             model.fit(Xtr_std, self.y_train)
             chosen_alpha = float(model.alpha_)
             logger.info(
@@ -376,8 +418,15 @@ class BaseMetricModel:
         y_pred = model.predict(Xval_std)
         result = self.eval_regressor("ridge_poly", y_pred)
         result.note = f"{result.note} | alpha={chosen_alpha:.6f} | poly_deg={degree} | n_features={Xtr_poly.shape[1]}"
-        # Return both the polynomial transformer and the fitted ridge model.
-        return result, (poly, model)
+        # Return the polynomial transformer, the fitted ridge model, and the
+        # standardisation statistics of the expanded features so inference can
+        # rebuild the exact polynomial + scaled pipeline.
+        return result, {
+            "poly": poly,
+            "model": model,
+            "poly_x_mean": x_mean,
+            "poly_x_std": x_std,
+        }
 
     def train_random_forest(
         self, n_estimators: int = 200, max_depth: Optional[int] = 10
@@ -432,6 +481,7 @@ class BaseMetricModel:
             return None
 
         Xtr, Xval = self._impute_train_val(self.X_train, self.X_val)
+        cv = _time_series_split(n_splits=max(2, cv_folds))
 
         param_dist = {
             "n_estimators": [100, 200, 300, 500],
@@ -450,7 +500,7 @@ class BaseMetricModel:
                 unique_classes = np.unique(y_train)
                 scoring = "roc_auc" if unique_classes.size > 1 else "accuracy"
                 cv = RandomizedSearchCV(
-                    base, param_dist, n_iter=n_iter, cv=cv_folds, scoring=scoring,
+                    base, param_dist, n_iter=n_iter, cv=cv, scoring=scoring,
                     random_state=42, n_jobs=-1, verbose=0,
                 )
                 cv.fit(Xtr, y_train)
@@ -470,7 +520,7 @@ class BaseMetricModel:
             else:
                 base = RandomForestRegressor(random_state=42)
                 cv = RandomizedSearchCV(
-                    base, param_dist, n_iter=n_iter, cv=cv_folds,
+                    base, param_dist, n_iter=n_iter, cv=cv,
                     scoring="neg_root_mean_squared_error",
                     random_state=42, n_jobs=-1, verbose=0,
                 )
@@ -545,6 +595,11 @@ class BaseMetricModel:
             n_features = Xtr.shape[1]
             Xtr_s, Xval_s = self._standardise(Xtr), self._standardise(Xval)
 
+            y_mean = float(np.mean(self.y_train))
+            y_std = float(np.std(self.y_train))
+            y_std = y_std if y_std > 0 else 1.0
+            y_train_s = (self.y_train - y_mean) / y_std
+
             def windows(X: np.ndarray, start: int) -> np.ndarray:
                 """Sequence i = rows [i-lookback+1 .. i], zero-padded at the very start."""
                 pad = np.zeros((lookback - 1, n_features))
@@ -553,15 +608,31 @@ class BaseMetricModel:
                 return Xp[idx]
 
             Xtr3 = windows(Xtr_s, 0)
-            # Validation windows need the last (lookback-1) train rows as context.
-            Xval3 = windows(np.vstack([Xtr_s[-(lookback - 1):], Xval_s]), lookback - 1)[: len(Xval_s)] \
-                if lookback > 1 else windows(Xval_s, 0)
+            # Validation windows need the last (lookback-1) rows as context, but
+            # they must come from immediately *before* validation (the observed
+            # history right after the 24h gap). Using the pre-gap training tail
+            # makes the first (lookback-1) validation windows jump across the
+            # gap to history that ended up to 24h too early.
+            if lookback > 1:
+                val_start = int(self.val_row_indices[0])
+                ctx_start = val_start - (lookback - 1)
+                ctx_std = self._standardise(
+                    self.df.iloc[ctx_start:val_start][self.feature_cols]
+                    .astype(float)
+                    .to_numpy()
+                )
+                Xval3 = windows(np.vstack([ctx_std, Xval_s]), lookback - 1)[: len(Xval_s)]
+            else:
+                Xval3 = windows(Xval_s, 0)
 
             # Inner chronological split of TRAIN for early stopping (keeps the
             # real validation set untouched).
-            n_inner = max(1, int(len(Xtr3) * 0.1))
-            X_fit, y_fit = Xtr3[:-n_inner], self.y_train[:-n_inner]
-            X_inner, y_inner = Xtr3[-n_inner:], self.y_train[-n_inner:]
+            inner_start = len(Xtr3) - max(1, int(len(Xtr3) * 0.15))
+            fit_end = inner_start - FORECAST_HORIZON_HOURS
+            if fit_end < 1:
+                raise ValueError("not enough training rows for a purged early-stopping split")
+            X_fit, y_fit = Xtr3[:fit_end], y_train_s[:fit_end]
+            X_inner, y_inner = Xtr3[inner_start:], y_train_s[inner_start:]
 
             inputs = keras.Input(shape=(lookback, n_features))
             x = keras.layers.LSTM(hidden)(inputs)
@@ -569,7 +640,7 @@ class BaseMetricModel:
             model = keras.Model(inputs, outputs)
             model.compile(optimizer=keras.optimizers.Adam(learning_rate=1e-3), loss="mse")
             early = keras.callbacks.EarlyStopping(
-                monitor="val_loss", patience=3, restore_best_weights=True
+                monitor="val_loss", patience=5, restore_best_weights=True
             )
             model.fit(
                 X_fit,
@@ -581,9 +652,11 @@ class BaseMetricModel:
                 verbose=0,
                 callbacks=[early],
             )
-            y_pred = model.predict(Xval3, verbose=0).ravel()
+            y_pred = model.predict(Xval3, verbose=0).ravel() * y_std + y_mean
+            inference_output = keras.layers.Rescaling(scale=y_std, offset=y_mean)(model.output)
+            inference_model = keras.Model(model.input, inference_output)
             tf.keras.backend.clear_session()
-            return self.eval_regressor("lstm", y_pred), model
+            return self.eval_regressor("lstm", y_pred), inference_model
         except Exception as exc:
             logger.warning("[%s] LSTM failed: %s", self.metric_name, exc)
             return None
@@ -606,6 +679,11 @@ class BaseMetricModel:
                 max_depth=max_depth,
                 learning_rate=learning_rate,
                 random_state=42,
+                subsample=0.8,
+                colsample_bytree=0.8,
+                reg_alpha=0.1,
+                reg_lambda=1.0,
+                n_jobs=-1,
             )
             model.fit(Xtr, self.y_train.astype(int))
             y_pred = model.predict(Xval)
@@ -621,20 +699,32 @@ class BaseMetricModel:
             max_depth=max_depth,
             learning_rate=learning_rate,
             random_state=42,
+            subsample=0.8,
+            colsample_bytree=0.8,
+            reg_alpha=0.1,
+            reg_lambda=1.0,
+            n_jobs=-1,
         )
         model.fit(Xtr, self.y_train)
         y_pred = model.predict(Xval)
         return self.eval_regressor("xgboost", y_pred), model
 
     def train_sarimax(
-        self, order=(2, 1, 0), seasonal_order=(1, 0, 0, 24), step: int = 24
+        self, order=(0, 0, 0), seasonal_order=(0, 0, 0, 24), step: int = 24
     ) -> Optional[tuple[EvalResult, dict]]:
+        """Fit regression-only SARIMAX; shifted targets make ARMA lags unavailable."""
         try:
             from statsmodels.tsa.statespace.sarimax import SARIMAX  # type: ignore
         except Exception as exc:
             logger.warning("[%s] SARIMAX skipped (statsmodels unavailable): %s", self.metric_name, exc)
             return None
         try:
+            # Lagged target values are future observations when y is shifted by 24h.
+            if any(order) or any(seasonal_order[:3]):
+                raise ValueError(
+                    "autoregressive, differencing, and moving-average terms cannot be "
+                    "used with targets shifted 24 hours ahead"
+                )
             Xtr, Xval = self._impute_train_val(self.X_train, self.X_val)
             Xtr_s, Xval_s = self._standardise(Xtr), self._standardise(Xval)
             model = SARIMAX(
@@ -642,10 +732,11 @@ class BaseMetricModel:
                 exog=Xtr_s,
                 order=order,
                 seasonal_order=seasonal_order,
+                trend="c",  # intercept / base value; without it SARIMAX is forced through zero
                 enforce_stationarity=False,
                 enforce_invertibility=False,
             )
-            res = model.fit(disp=False)
+            res = model.fit(disp=False, maxiter=100)
             # Rolling forecast: predict `step` hours, then feed the actuals back
             # into the state (no refit) so the forecast never drifts from one
             # fixed state across the whole validation block.
@@ -656,20 +747,13 @@ class BaseMetricModel:
                 res = res.append(yb, exog=xb, refit=False)
             y_pred = np.concatenate(preds)
 
-            # --- Save only what is needed to reconstruct + run the model ---
-            # Do NOT save the full SARIMAX results object (large, may not
-            # serialize cleanly). Save params, order settings, and the
-            # standardiser / imputation stats needed at inference time.
             model_bundle = {
                 "model_type": "sarimax",
-                "params": res.params,
-                "order": order,
-                "seasonal_order": seasonal_order,
+                "results": res,
                 "x_mean": self._x_mean,
                 "x_std": self._x_std,
                 "impute_med": self._impute_med,
                 "feature_cols": self.feature_cols,
-                "y_train_last": self.y_train[-1:],
             }
             return self.eval_regressor("sarimax", y_pred), model_bundle
         except Exception as exc:
@@ -753,12 +837,22 @@ class BaseMetricModel:
                 best.model_name,
             )
             return
+        # Persist the training-time imputation + standardisation state with the
+        # model so inference can rebuild exactly the scaled inputs the model
+        # was trained on (impute_med / x_mean / x_std are train-only stats).
+        scaler_state = {
+            "impute_med": self._impute_med,
+            "x_mean": self._x_mean,
+            "x_std": self._x_std,
+            "feature_cols": self.feature_cols,
+        }
         register_model(
             metric_name=self.metric_name,
             model_obj=model_obj,
             score=(best.primary_score() if self.is_classifier else best.rmse),
             higher_is_better=self.is_classifier,
             model_name=f"{self.metric_name}_model",
+            scaler_state=scaler_state,
         )
 
     def _log_results(self, results: list[EvalResult]) -> None:

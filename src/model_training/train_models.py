@@ -42,6 +42,7 @@ for p in (str(TRAINING_DIR), str(SRC_ROOT), str(REPO_ROOT)):
         sys.path.insert(0, p)
 
 from model_training.metrics.aqi import PM25Model
+from model_training.metrics.base_metric import FORECAST_HORIZON_HOURS
 from model_training.metrics.humidity import HumidityModel
 from model_training.metrics.precipitation import PrecipitationMMModel, RainProbabilityModel
 from model_training.metrics.temperature import TemperatureModel
@@ -50,7 +51,6 @@ from model_training.metrics.wind import WindDirectionModel, WindSpeedModel
 
 load_dotenv()
 
-FORECAST_HORIZON_HOURS = 24
 FEATURE_GROUP_NAME = "weather_air_quality_features"
 FEATURE_GROUP_VERSION = 1
 CSV_FALLBACK = REPO_ROOT / "weather_historical_features.csv"
@@ -145,9 +145,16 @@ def add_targets(df: pd.DataFrame) -> pd.DataFrame:
         else:
             logger.warning("source column '%s' missing — target '%s' not built", source_col, target_col)
 
-    # Classifier target: "rain in the next 24h" derived from future precipitation.
+    # Classifier target: any rain in the next 24 hourly observations.
     if "precip_mm" in df.columns:
-        df["target_rain_binary"] = (df["precip_mm"].shift(-h) > 0).astype("Int64")
+        future_precip = df["precip_mm"].shift(-1).iloc[::-1]
+        future_window = future_precip.rolling(window=h, min_periods=1)
+        future_max = future_window.max().iloc[::-1]
+        future_count = future_window.count().iloc[::-1]
+        rain_target = (future_max > 0).astype("Int64")
+        # A partial window is unknown, not a no-rain example.
+        rain_target.loc[future_count < h] = pd.NA
+        df["target_rain_binary"] = rain_target
 
     before = len(df)
     df = df.iloc[:-h].reset_index(drop=True)
@@ -165,8 +172,8 @@ def _summarise(results_by_metric: dict) -> None:
         non_naive = [r for r in results if not r.model_name.startswith("naive")]
         if is_clf:
             best = max(
-                [r for r in non_naive if r.accuracy is not None],
-                key=lambda r: r.accuracy,
+                [r for r in non_naive if r.primary_score() is not None],
+                key=lambda r: r.primary_score(),
                 default=None,
             )
         else:
@@ -183,7 +190,15 @@ def _summarise(results_by_metric: dict) -> None:
                 line += f" | naive RMSE={naive.rmse:.4f}"
         if best:
             if best.accuracy is not None:
-                line += f" | best={best.model_name:<14s} acc={best.accuracy:.4f}"
+                roc = (
+                    f"{best.roc_auc:.4f}"
+                    if best.roc_auc is not None and pd.notna(best.roc_auc)
+                    else "nan"
+                )
+                line += (
+                    f" | best={best.model_name:<14s} acc={best.accuracy:.4f}"
+                    f" roc_auc={roc}"
+                )
             else:
                 line += f" | best={best.model_name:<14s} RMSE={best.rmse:.4f} MAE={best.mae if best.mae is not None else float('nan'):.4f} R²={best.r2 if best.r2 is not None else float('nan'):.4f}"
         elif naive:

@@ -17,12 +17,9 @@ from __future__ import annotations
 
 import logging
 
-import math
-
 import numpy as np
 
-from .base_metric import BaseMetricModel
-from .base_metric import EvalResult
+from .base_metric import BaseMetricModel, EvalResult, _time_series_split
 
 WIND_FEATURES = [
     "wind_speed_ms",
@@ -94,30 +91,30 @@ class WindDirectionModel(BaseMetricModel):
             source_col=self.SOURCE_COL,
         )
 
-        logger = logging.getLogger("train_models")
-
-        # Rows where the sine target is valid (cos shares the same validity).
-        df_valid = self.df.loc[self.df[self.TARGET_SIN].notna()].reset_index(drop=True)
-        n = len(df_valid)
-        n_train = max(1, int(math.floor(n * self.train_frac)))
+        train_rows = self.df.iloc[self.train_row_indices]
+        val_rows = self.df.iloc[self.val_row_indices]
 
         # Targets: 24h-ahead shifted sin/cos.
-        sin_target = df_valid[self.TARGET_SIN].astype(float).to_numpy()
-        cos_target = df_valid[self.TARGET_COS].astype(float).to_numpy()
+        sin_target_train = train_rows[self.TARGET_SIN].astype(float).to_numpy()
+        sin_target_val = val_rows[self.TARGET_SIN].astype(float).to_numpy()
+        cos_target_train = train_rows[self.TARGET_COS].astype(float).to_numpy()
+        cos_target_val = val_rows[self.TARGET_COS].astype(float).to_numpy()
         # Naive inputs: current (unshifted) sin/cos features.
-        sin_current = df_valid["wind_dir_sin"].astype(float).to_numpy()
-        cos_current = df_valid["wind_dir_cos"].astype(float).to_numpy()
+        sin_current_train = train_rows["wind_dir_sin"].astype(float).to_numpy()
+        sin_current_val = val_rows["wind_dir_sin"].astype(float).to_numpy()
+        cos_current_train = train_rows["wind_dir_cos"].astype(float).to_numpy()
+        cos_current_val = val_rows["wind_dir_cos"].astype(float).to_numpy()
 
-        self.y_sin_train = sin_target[:n_train]
-        self.y_sin_val = sin_target[n_train:]
-        self.y_cos_train = cos_target[:n_train]
-        self.y_cos_val = cos_target[n_train:]
+        self.y_sin_train = sin_target_train
+        self.y_sin_val = sin_target_val
+        self.y_cos_train = cos_target_train
+        self.y_cos_val = cos_target_val
         # Naive inputs: current (unshifted) sin/cos features. Keep train copies
         # so we can impute NaN in the validation set using train statistics.
-        self.cur_sin_train = sin_current[:n_train]
-        self.cur_cos_train = cos_current[:n_train]
-        self.cur_sin_val = sin_current[n_train:]
-        self.cur_cos_val = cos_current[n_train:]
+        self.cur_sin_train = sin_current_train
+        self.cur_cos_train = cos_current_train
+        self.cur_sin_val = sin_current_val
+        self.cur_cos_val = cos_current_val
 
     def run(self) -> list[EvalResult]:
         """Train sin+cos pairs per family, score on decoded angle circular MAE."""
@@ -215,7 +212,7 @@ class WindDirectionModel(BaseMetricModel):
 
             base_sin = RandomForestRegressor(random_state=42)
             cv_sin = RandomizedSearchCV(
-                base_sin, param_dist, n_iter=15, cv=3,
+                base_sin, param_dist, n_iter=15, cv=_time_series_split(n_splits=3),
                 scoring="neg_root_mean_squared_error",
                 random_state=42, n_jobs=-1, verbose=0,
             )
@@ -224,7 +221,7 @@ class WindDirectionModel(BaseMetricModel):
 
             base_cos = RandomForestRegressor(random_state=42)
             cv_cos = RandomizedSearchCV(
-                base_cos, param_dist, n_iter=15, cv=3,
+                base_cos, param_dist, n_iter=15, cv=_time_series_split(n_splits=3),
                 scoring="neg_root_mean_squared_error",
                 random_state=42, n_jobs=-1, verbose=0,
             )
@@ -278,11 +275,15 @@ class WindDirectionModel(BaseMetricModel):
         try:
             from xgboost import XGBRegressor  # type: ignore
             m_sin = XGBRegressor(
-                n_estimators=200, max_depth=6, learning_rate=0.1, random_state=42
+                n_estimators=200, max_depth=6, learning_rate=0.1, random_state=42,
+                subsample=0.8, colsample_bytree=0.8,
+                reg_alpha=0.1, reg_lambda=1.0, n_jobs=-1
             )
             m_sin.fit(Xtr, self.y_sin_train)
             m_cos = XGBRegressor(
-                n_estimators=200, max_depth=6, learning_rate=0.1, random_state=42
+                n_estimators=200, max_depth=6, learning_rate=0.1, random_state=42,
+                subsample=0.8, colsample_bytree=0.8,
+                reg_alpha=0.1, reg_lambda=1.0, n_jobs=-1
             )
             m_cos.fit(Xtr, self.y_cos_train)
             pred_deg = decode_wind_direction(
@@ -326,6 +327,12 @@ class WindDirectionModel(BaseMetricModel):
             "family": best.model_name,
             "sin": candidates[best.model_name][0],
             "cos": candidates[best.model_name][1],
+            # Scaler / imputation state (train-only statistics) so inference can
+            # rebuild exactly the scaled inputs the sin/cos Ridge pair saw.
+            "impute_med": self._impute_med,
+            "x_mean": self._x_mean,
+            "x_std": self._x_std,
+            "feature_cols": self.feature_cols,
         }
         register_model(
             metric_name=self.metric_name,

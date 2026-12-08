@@ -5,8 +5,7 @@ Two separate models, as required by the project brief:
   1. PrecipitationMMModel  — regressor for precipitation amount (mm) in the
      next 24h. Precipitation is mostly zeros, so its distribution is logged
      during EDA.
-  2. RainProbabilityModel  — Random Forest classifier for "rain in the next
-     24h" (binary target derived from precip_mm shifted -24 > 0).
+  2. RainProbabilityModel  — classifier for any rain during the next 24 hours.
 
 Shared features (common + metric-specific):
   precip_mm, rain_prob_pct, precip_roll_sum_6h/24h, humidity_pct,
@@ -18,10 +17,13 @@ from __future__ import annotations
 import logging
 
 import numpy as np
-import pandas as pd
 from typing import Optional, Sequence
 
-from .base_metric import BaseMetricModel
+from .base_metric import (
+    FORECAST_HORIZON_HOURS,
+    BaseMetricModel,
+    _time_series_split,
+)
 
 logger = logging.getLogger("precipitation")
 
@@ -80,8 +82,8 @@ class RainProbabilityModel(BaseMetricModel):
     """
     Classifier for "rain in the next 24h".
 
-    Target: binary (precip_mm shifted -24 > 0). Built in train_models as
-    target_rain_binary so no 24h-ahead value leaks into the features.
+    Target: whether any hourly precipitation occurs in the next 24 hours.
+    Built in train_models as target_rain_binary.
     Uses the same features as the mm regressor.
     """
 
@@ -128,8 +130,10 @@ class RainProbabilityModel(BaseMetricModel):
         result = self.train_xgboost(n_estimators=300, max_depth=6, learning_rate=0.1)
         if result is not None:
             results.append(result)
-        # Ridge classifier.
-        result = self._train_ridge_classifier()
+        # Logistic regression classifier (replaces RidgeClassifier, which has no
+        # predict_proba and therefore no ROC-AUC — it was being compared
+        # unfairly on accuracy against ROC-AUC models).
+        result = self._train_logistic_regression()
         if result is not None:
             results.append(result)
         # LSTM classifier.
@@ -141,55 +145,64 @@ class RainProbabilityModel(BaseMetricModel):
     # ------------------------------------------------------------------ #
     # Classifier-specific trainers (Ridge + LSTM)                        #
     # ------------------------------------------------------------------ #
-    def _train_ridge_classifier(
-        self, alphas: Optional[Sequence[float]] = None
+    def _train_logistic_regression(
+        self, Cs: Optional[Sequence[float]] = None
     ) -> Optional[tuple]:
-        """Ridge classifier with cross-validated alpha selection.
+        """Logistic regression with cross-validated regularisation.
 
-        Uses RidgeClassifierCV to pick the best regularisation strength from a
-        grid of alphas. Falls back to a fixed RidgeClassifier if CV fails.
+        Unlike RidgeClassifier, LogisticRegression exposes ``predict_proba``,
+        so ROC-AUC can be computed and the rain model is compared fairly
+        against the other probabilistic classifiers. Inputs are standardised
+        with train-only statistics (the scaler state is saved with the model
+        at registration time).
+
+        Uses LogisticRegressionCV to pick the best inverse-regularisation
+        strength C from a grid. Falls back to a fixed C=1.0 if CV fails.
         """
         try:
-            from sklearn.linear_model import RidgeClassifier, RidgeClassifierCV  # type: ignore
+            from sklearn.linear_model import LogisticRegression, LogisticRegressionCV  # type: ignore
         except Exception as exc:
             logger.warning(
-                "[rain_probability] Ridge classifier skipped (scikit-learn unavailable): %s",
+                "[rain_probability] Logistic regression skipped (scikit-learn unavailable): %s",
                 exc,
             )
             return None
 
-        if alphas is None:
-            alphas = np.logspace(-5, 5, 11).tolist()
+        if Cs is None:
+            Cs = np.logspace(-5, 5, 11).tolist()
 
         Xtr, Xval = self._impute_train_val(self.X_train, self.X_val)
+        Xtr_std = self._standardise(Xtr)
+        Xval_std = self._standardise(Xval)
 
-        # Try cross-validated alpha selection first.
+        # Try cross-validated C selection first (ranked on ROC-AUC).
         try:
-            model = RidgeClassifierCV(alphas=list(alphas), cv=5)
-            model.fit(Xtr, self.y_train)
-            chosen_alpha = float(model.alpha_)
+            model = LogisticRegressionCV(
+                Cs=list(Cs),
+                cv=_time_series_split(),
+                scoring="roc_auc",
+                max_iter=5000,
+                random_state=42,
+            )
+            model.fit(Xtr_std, self.y_train)
+            chosen_c = float(model.C_)
             logger.info(
-                "[rain_probability] RidgeClassifierCV selected alpha=%.6f (from %d candidates)",
-                chosen_alpha, len(alphas),
+                "[rain_probability] LogisticRegressionCV selected C=%.6f (from %d candidates)",
+                chosen_c, len(Cs),
             )
         except Exception as cv_exc:
             logger.warning(
-                "[rain_probability] RidgeClassifierCV failed (%s) — falling back to fixed RidgeClassifier",
+                "[rain_probability] LogisticRegressionCV failed (%s) — falling back to fixed C=1.0",
                 cv_exc,
             )
-            model = RidgeClassifier(random_state=42)
-            model.fit(Xtr, self.y_train)
-            chosen_alpha = 1.0
+            model = LogisticRegression(C=1.0, max_iter=5000, random_state=42)
+            model.fit(Xtr_std, self.y_train)
+            chosen_c = 1.0
 
-        y_pred = model.predict(Xval)
-        y_prob = None
-        if hasattr(model, "predict_proba"):
-            try:
-                y_prob = model.predict_proba(Xval)[:, 1]
-            except Exception:
-                pass
-        result = self.eval_classifier("ridge", y_pred, y_prob)
-        result.note = f"{result.note} | alpha={chosen_alpha:.6f}"
+        y_pred = model.predict(Xval_std)
+        y_prob = model.predict_proba(Xval_std)[:, 1]
+        result = self.eval_classifier("logistic_regression", y_pred, y_prob)
+        result.note = f"{result.note} | C={chosen_c:.6f}"
         return result, model
 
     def _train_lstm_classifier(
@@ -217,17 +230,33 @@ class RainProbabilityModel(BaseMetricModel):
                 return Xp[idx]
 
             Xtr3 = windows(Xtr_std, 0)
-            Xval3 = (
-                windows(np.vstack([Xtr_std[-(lookback - 1) :], Xval_std]), lookback - 1)[
-                    : len(Xval_std)
-                ]
-                if lookback > 1
-                else windows(Xval_std, 0)
-            )
+            # Validation windows need the last (lookback-1) rows as context, but
+            # they must come from immediately *before* validation (observed
+            # history right after the 24h gap). Using the pre-gap training tail
+            # makes the first (lookback-1) validation windows jump across the
+            # gap to history that ended up to 24h too early.
+            if lookback > 1:
+                val_start = int(self.val_row_indices[0])
+                ctx_start = val_start - (lookback - 1)
+                ctx_std = self._standardise(
+                    self.df.iloc[ctx_start:val_start][self.feature_cols]
+                    .astype(float)
+                    .to_numpy()
+                )
+                Xval3 = (
+                    windows(np.vstack([ctx_std, Xval_std]), lookback - 1)[
+                        : len(Xval_std)
+                    ]
+                )
+            else:
+                Xval3 = windows(Xval_std, 0)
 
-            n_inner = max(1, int(len(Xtr3) * 0.1))
-            X_fit, y_fit = Xtr3[:-n_inner], self.y_train[:-n_inner]
-            X_inner, y_inner = Xtr3[-n_inner:], self.y_train[-n_inner:]
+            inner_start = len(Xtr3) - max(1, int(len(Xtr3) * 0.1))
+            fit_end = inner_start - FORECAST_HORIZON_HOURS
+            if fit_end < 1:
+                raise ValueError("not enough training rows for a purged early-stopping split")
+            X_fit, y_fit = Xtr3[:fit_end], self.y_train[:fit_end]
+            X_inner, y_inner = Xtr3[inner_start:], self.y_train[inner_start:]
 
             inputs = keras.Input(shape=(lookback, n_features))
             x = keras.layers.LSTM(hidden)(inputs)
