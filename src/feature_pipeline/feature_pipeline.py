@@ -1083,7 +1083,7 @@ def _source_is_empty(name: str, data: Optional[Dict[str, Any]]) -> bool:
     return False
 
 
-def main():
+def run_ingestion():
     """Entry point for running the pipeline as a script."""
     lat = float(os.getenv("WEATHER_LAT", 24.8607))
     lon = float(os.getenv("WEATHER_LON", 67.0011))
@@ -1157,4 +1157,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_ingestion()

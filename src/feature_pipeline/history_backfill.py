@@ -1045,8 +1045,7 @@ def main():
         df = pd.DataFrame()
 
     if df.empty:
-        logger.error("No data fetched — aborting backfill.")
-        return
+        raise RuntimeError("No data fetched — aborting backfill.")
 
     # Impute missing values before feature engineering
     df = impute_missing_values(df)

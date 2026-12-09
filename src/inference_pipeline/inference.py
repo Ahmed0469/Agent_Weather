@@ -95,8 +95,8 @@ def fetch_best_model_bundle(metric: str, project : project.Project):
     return bundle["model"], bundle.get("scaler")
 
 
-def fetch_latest_features(project) -> pd.Series:
-    """Read the latest feature row from the Hopsworks feature group."""
+def fetch_latest_features(project) -> pd.DataFrame:
+    """Read the feature group sorted chronologically."""
     feature_store = project.get_feature_store()
     feature_group = feature_store.get_feature_group(
         name=FEATURE_GROUP_NAME, version=FEATURE_GROUP_VERSION
@@ -113,13 +113,15 @@ def fetch_latest_features(project) -> pd.Series:
 
     features = features.copy()
     features["timestamp"] = pd.to_datetime(features["timestamp"], errors="raise")
-    latest_row = features.sort_values("timestamp", kind="stable").iloc[-1]
+    features = features.sort_values("timestamp", kind="stable").reset_index(drop=True)
     logger.info(
-        "Fetched latest row from Hopsworks feature group '%s' at %s",
+        "Fetched %d rows from Hopsworks feature group '%s'; latest at %s",
+        len(features),
         FEATURE_GROUP_NAME,
-        latest_row["timestamp"],
+        features["timestamp"].iloc[-1],
     )
-    return latest_row
+    return features
+
 
 
 def _standardise_row(raw: np.ndarray, scaler: dict) -> np.ndarray:
@@ -133,7 +135,7 @@ def _standardise_row(raw: np.ndarray, scaler: dict) -> np.ndarray:
 
 
 def predict_metric(
-    metric: str, model_obj, scaler: dict | None, latest_row: pd.Series
+    metric: str, model_obj, scaler: dict | None, features_df: pd.DataFrame
 ) -> float:
     """Predict one metric from only the features recorded with its model."""
     if scaler is None and isinstance(model_obj, dict) and "feature_cols" in model_obj:
@@ -141,10 +143,11 @@ def predict_metric(
     if scaler is None:
         raise ValueError(f"[{metric}] model has no saved scaler state")
 
+    latest_row = features_df.iloc[-1]
     feature_cols = list(scaler["feature_cols"])
-    missing = [column for column in feature_cols if column not in latest_row.index]
+    missing = [column for column in feature_cols if column not in features_df.columns]
     if missing:
-        raise ValueError(f"[{metric}] latest feature row missing columns: {missing}")
+        raise ValueError(f"[{metric}] feature data missing columns: {missing}")
 
     predict_delta = bool(
         scaler.get("predict_delta")
@@ -187,14 +190,26 @@ def predict_metric(
         X_poly_std = (X_poly - px_mean) / px_std
         pred = float(model_obj["model"].predict(X_poly_std)[0])
     else:
-        X_std = _standardise_row(raw, scaler)
+        # Check if model expects a 3D sequence (e.g., Keras LSTM: (None, lookback, n_features))
+        input_shape = getattr(model_obj, "input_shape", None)
+        if isinstance(input_shape, tuple) and len(input_shape) == 3:
+            lookback = int(input_shape[1])
+            window_df = features_df.iloc[-lookback:]
+            raw_seq = window_df[feature_cols].astype(float).to_numpy()
+            X_seq_std = _standardise_row(raw_seq, scaler)
+            if len(X_seq_std) < lookback:
+                pad = np.zeros((lookback - len(X_seq_std), X_seq_std.shape[1]), dtype=float)
+                X_seq_std = np.vstack([pad, X_seq_std])
+            X_in = X_seq_std.reshape(1, lookback, -1)
+        else:
+            X_in = _standardise_row(raw, scaler)
+
         if metric in CLASSIFIER_METRICS and hasattr(model_obj, "predict_proba"):
-            probabilities = np.asarray(model_obj.predict_proba(X_std))
+            probabilities = np.asarray(model_obj.predict_proba(X_in))
             classes = list(getattr(model_obj, "classes_", [0, 1]))
             pred = float(probabilities[0, classes.index(1)])
         elif hasattr(model_obj, "predict"):
-            # Keras classifiers return their probability from predict().
-            pred = float(np.asarray(model_obj.predict(X_std)).reshape(-1)[0])
+            pred = float(np.asarray(model_obj.predict(X_in)).reshape(-1)[0])
         else:
             raise ValueError(f"[{metric}] unrecognised model bundle: {type(model_obj)}")
 
@@ -207,6 +222,7 @@ def predict_metric(
         pred += baseline_val
 
     return pred
+
 
 
 
@@ -250,20 +266,21 @@ def write_forecast_ledger(
 
 def run_inference() -> tuple[dict[str, float], pd.Timestamp]:
     project = _hopsworks_project()
-    latest_row = fetch_latest_features(project)
-    data_time = pd.Timestamp(latest_row["timestamp"])
+    features_df = fetch_latest_features(project)
+    data_time = pd.Timestamp(features_df["timestamp"].iloc[-1])
     forecast_time = data_time + pd.Timedelta(hours=FORECAST_HORIZON_HOURS)
     logger.info("Latest data time %s; forecasting for %s", data_time, forecast_time)
 
     predictions = {}
     for metric in MODEL_NAMES:
         model_obj, scaler = fetch_best_model_bundle(metric, project)
-        predictions[metric] = predict_metric(metric, model_obj, scaler, latest_row)
+        predictions[metric] = predict_metric(metric, model_obj, scaler, features_df)
         logger.info("[%s] -> %.4f", metric, predictions[metric])
 
     ledger = ensure_forecast_ledger(project)
     write_forecast_ledger(ledger, forecast_time, predictions)
     return predictions, forecast_time
+
 
 
 if __name__ == "__main__":
