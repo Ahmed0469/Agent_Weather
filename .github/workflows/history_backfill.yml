@@ -7,7 +7,7 @@ env:
   PYTHON_VERSION: '3.12'
 
 jobs:
-  run-feature-pipeline:
+  run-history-pipeline:
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
