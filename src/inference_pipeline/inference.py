@@ -1,0 +1,270 @@
+"""Generate and store 24-hour-ahead weather forecasts from Hopsworks."""
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+from dotenv import load_dotenv
+from hopsworks_common import project
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_ROOT = REPO_ROOT / "src"
+for path in (str(SRC_ROOT), str(REPO_ROOT)):
+    if path not in sys.path:
+        sys.path.insert(0, path)
+
+load_dotenv()
+
+from model_training.metrics.base_metric import (
+    FORECAST_HORIZON_HOURS,
+    forecast_sarimax,
+)
+from model_training.metrics.wind import decode_wind_direction
+
+logger = logging.getLogger("inference")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+
+FEATURE_GROUP_NAME = "weather_air_quality_features"
+FEATURE_GROUP_VERSION = 1
+FORECAST_LEDGER_NAME = "forecast_ledger"
+FORECAST_LEDGER_VERSION = 1
+
+MODEL_NAMES = {
+    "temperature": "temperature_model",
+    "humidity": "humidity_model",
+    "precipitation_mm": "precipitation_mm_model",
+    "rain_probability": "rain_probability_model",
+    "uv_index": "uv_index_model",
+    "wind_speed": "wind_speed_model",
+    "wind_direction": "wind_direction_model",
+    "pm2_5": "pm2_5_model",
+}
+CLASSIFIER_METRICS = {"rain_probability"}
+
+
+def _hopsworks_project():
+    """Log in to the configured Hopsworks project or raise a clear error."""
+    try:
+        import hopsworks  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError("Hopsworks is required to run inference") from exc
+
+    api_key = os.getenv("HOPSWORKS_API_KEY")
+    project_name = os.getenv("HOPSWORKS_PROJECT")
+    host = os.getenv("HOPSWORKS_HOST")
+    if not api_key or not project_name:
+        raise RuntimeError(
+            "HOPSWORKS_API_KEY and HOPSWORKS_PROJECT must be configured"
+        )
+    return hopsworks.login(
+        host=host, project=project_name, api_key_value=api_key
+    )
+
+
+def fetch_best_model_bundle(metric: str, project : project.Project):
+    """Download the best registered model and its saved scaler state."""
+    name = MODEL_NAMES[metric]
+    higher_is_better = metric in CLASSIFIER_METRICS
+    registry = project.get_model_registry()
+    model_ref = registry.get_best_model(
+        name, "validation_score", "max" if higher_is_better else "min"
+    )
+    bundle_path = Path(model_ref.download()) / "model.pkl"
+    if not bundle_path.is_file():
+        raise FileNotFoundError(
+            f"Downloaded model bundle for {metric!r} is missing: {bundle_path}"
+        )
+
+    bundle = joblib.load(bundle_path)
+    logger.info(
+        "Fetched %s model '%s' (version %s) from Hopsworks",
+        metric,
+        name,
+        getattr(model_ref, "version", "?"),
+    )
+    return bundle["model"], bundle.get("scaler")
+
+
+def fetch_latest_features(project) -> pd.Series:
+    """Read the latest feature row from the Hopsworks feature group."""
+    feature_store = project.get_feature_store()
+    feature_group = feature_store.get_feature_group(
+        name=FEATURE_GROUP_NAME, version=FEATURE_GROUP_VERSION
+    )
+    features = feature_group.read(dataframe_type="pandas")
+    if features is None or features.empty:
+        raise RuntimeError(
+            f"Hopsworks feature group {FEATURE_GROUP_NAME!r} is empty"
+        )
+    if "timestamp" not in features.columns:
+        raise ValueError(
+            f"Hopsworks feature group {FEATURE_GROUP_NAME!r} has no 'timestamp' column"
+        )
+
+    features = features.copy()
+    features["timestamp"] = pd.to_datetime(features["timestamp"], errors="raise")
+    latest_row = features.sort_values("timestamp", kind="stable").iloc[-1]
+    logger.info(
+        "Fetched latest row from Hopsworks feature group '%s' at %s",
+        FEATURE_GROUP_NAME,
+        latest_row["timestamp"],
+    )
+    return latest_row
+
+
+def _standardise_row(raw: np.ndarray, scaler: dict) -> np.ndarray:
+    """Impute and standardise one row with the training-time scaler values."""
+    impute_med = np.asarray(scaler["impute_med"], dtype=float)
+    x_mean = np.asarray(scaler["x_mean"], dtype=float)
+    x_std = np.asarray(scaler["x_std"], dtype=float)
+    x_std = np.where(x_std == 0.0, 1.0, x_std)
+    raw = np.where(np.isfinite(raw), raw, np.broadcast_to(impute_med, raw.shape))
+    return (raw - x_mean) / x_std
+
+
+def predict_metric(
+    metric: str, model_obj, scaler: dict | None, latest_row: pd.Series
+) -> float:
+    """Predict one metric from only the features recorded with its model."""
+    if scaler is None and isinstance(model_obj, dict) and "feature_cols" in model_obj:
+        scaler = model_obj
+    if scaler is None:
+        raise ValueError(f"[{metric}] model has no saved scaler state")
+
+    feature_cols = list(scaler["feature_cols"])
+    missing = [column for column in feature_cols if column not in latest_row.index]
+    if missing:
+        raise ValueError(f"[{metric}] latest feature row missing columns: {missing}")
+
+    predict_delta = bool(
+        scaler.get("predict_delta")
+        or (isinstance(model_obj, dict) and model_obj.get("predict_delta"))
+    )
+    source_col = (
+        scaler.get("source_col")
+        or (isinstance(model_obj, dict) and model_obj.get("source_col"))
+        or "temp_c"
+    )
+    if predict_delta and source_col not in latest_row.index:
+        raise ValueError(
+            f"[{metric}] delta prediction requires source column '{source_col}' in latest_row"
+        )
+
+    raw = np.asarray([latest_row[column] for column in feature_cols], dtype=float)
+    raw = raw.reshape(1, -1)
+
+    if isinstance(model_obj, dict) and model_obj.get("model_type") == "sarimax":
+        baseline = np.array([latest_row[source_col]], dtype=float) if predict_delta else None
+        return float(forecast_sarimax(model_obj, raw, baseline=baseline)[0])
+
+    if isinstance(model_obj, dict) and "sin" in model_obj and "cos" in model_obj:
+        X_std = _standardise_row(raw, scaler)
+        sin_pred = float(model_obj["sin"].predict(X_std)[0])
+        cos_pred = float(model_obj["cos"].predict(X_std)[0])
+        pred = float(
+            decode_wind_direction(np.array([sin_pred]), np.array([cos_pred]))[0]
+        )
+    elif isinstance(model_obj, dict) and "poly" in model_obj and "model" in model_obj:
+        raw_imp = np.where(
+            np.isfinite(raw),
+            raw,
+            np.broadcast_to(np.asarray(scaler["impute_med"], dtype=float), raw.shape),
+        )
+        X_poly = model_obj["poly"].transform(raw_imp)
+        px_mean = np.asarray(model_obj["poly_x_mean"], dtype=float)
+        px_std = np.asarray(model_obj["poly_x_std"], dtype=float)
+        px_std = np.where(px_std == 0.0, 1.0, px_std)
+        X_poly_std = (X_poly - px_mean) / px_std
+        pred = float(model_obj["model"].predict(X_poly_std)[0])
+    else:
+        X_std = _standardise_row(raw, scaler)
+        if metric in CLASSIFIER_METRICS and hasattr(model_obj, "predict_proba"):
+            probabilities = np.asarray(model_obj.predict_proba(X_std))
+            classes = list(getattr(model_obj, "classes_", [0, 1]))
+            pred = float(probabilities[0, classes.index(1)])
+        elif hasattr(model_obj, "predict"):
+            # Keras classifiers return their probability from predict().
+            pred = float(np.asarray(model_obj.predict(X_std)).reshape(-1)[0])
+        else:
+            raise ValueError(f"[{metric}] unrecognised model bundle: {type(model_obj)}")
+
+    if predict_delta:
+        baseline_val = float(latest_row[source_col])
+        if not np.isfinite(baseline_val):
+            raise ValueError(
+                f"[{metric}] baseline column '{source_col}' is NaN/inf in latest_row"
+            )
+        pred += baseline_val
+
+    return pred
+
+
+
+def ensure_forecast_ledger(project):
+    """Get or create the forecast feature group with a timestamp key."""
+    from hsfs import feature
+
+    features = [
+        feature.Feature(name="time", type="timestamp"),
+        *(feature.Feature(name=metric, type="double") for metric in MODEL_NAMES),
+    ]
+    return project.get_feature_store().get_or_create_feature_group(
+        name=FORECAST_LEDGER_NAME,
+        version=FORECAST_LEDGER_VERSION,
+        primary_key=["time"],
+        features=features,
+        description="24-hour-ahead predictions for all weather metrics",
+        online_enabled=False,
+        time_travel_format="HUDI",
+    )
+
+
+def write_forecast_ledger(
+    feature_group, forecast_time: pd.Timestamp, predictions: dict[str, float]
+) -> None:
+    """Upsert one complete set of metric predictions into the ledger."""
+    missing = set(MODEL_NAMES) - predictions.keys()
+    if missing:
+        raise ValueError(f"Forecast ledger row is missing metrics: {sorted(missing)}")
+
+    row = {"time": forecast_time, **predictions}
+    feature_group.insert(
+        pd.DataFrame([row]), operation="upsert", wait=True
+    )
+    logger.info(
+        "Wrote forecast ledger row for %s: %s",
+        forecast_time,
+        {metric: round(value, 4) for metric, value in predictions.items()},
+    )
+
+
+def run_inference() -> tuple[dict[str, float], pd.Timestamp]:
+    project = _hopsworks_project()
+    latest_row = fetch_latest_features(project)
+    data_time = pd.Timestamp(latest_row["timestamp"])
+    forecast_time = data_time + pd.Timedelta(hours=FORECAST_HORIZON_HOURS)
+    logger.info("Latest data time %s; forecasting for %s", data_time, forecast_time)
+
+    predictions = {}
+    for metric in MODEL_NAMES:
+        model_obj, scaler = fetch_best_model_bundle(metric, project)
+        predictions[metric] = predict_metric(metric, model_obj, scaler, latest_row)
+        logger.info("[%s] -> %.4f", metric, predictions[metric])
+
+    ledger = ensure_forecast_ledger(project)
+    write_forecast_ledger(ledger, forecast_time, predictions)
+    return predictions, forecast_time
+
+
+if __name__ == "__main__":
+    run_inference()

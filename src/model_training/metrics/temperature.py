@@ -36,6 +36,7 @@ class TemperatureModel(BaseMetricModel):
             feature_cols=self.FEATURES,
             metric_name="temperature",
             source_col=self.SOURCE_COL,
+            predict_delta=True,
         )
 
     def _train_extra_models(self):

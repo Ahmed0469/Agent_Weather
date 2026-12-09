@@ -46,7 +46,9 @@ def _time_series_split(n_splits: int = 5):
     return TimeSeriesSplit(n_splits=n_splits, gap=FORECAST_HORIZON_HOURS)
 
 
-def forecast_sarimax(bundle: dict, X: np.ndarray) -> np.ndarray:
+def forecast_sarimax(
+    bundle: dict, X: np.ndarray, baseline: Optional[np.ndarray] = None
+) -> np.ndarray:
     """Forecast from a registered SARIMAX bundle using raw feature values."""
     X = np.asarray(X, dtype=float)
     if X.ndim == 1:
@@ -56,12 +58,27 @@ def forecast_sarimax(bundle: dict, X: np.ndarray) -> np.ndarray:
     if not len(X):
         return np.empty(0, dtype=float)
 
-    X = np.where(np.isfinite(X), X, np.broadcast_to(bundle["impute_med"], X.shape))
-    X = (X - bundle["x_mean"]) / bundle["x_std"]
-    return np.asarray(
-        bundle["results"].forecast(steps=len(X), exog=X),
+    X_imp = np.where(np.isfinite(X), X, np.broadcast_to(bundle["impute_med"], X.shape))
+    X_std = (X_imp - bundle["x_mean"]) / bundle["x_std"]
+    preds = np.asarray(
+        bundle["results"].forecast(steps=len(X_std), exog=X_std),
         dtype=float,
     )
+
+    if bundle.get("predict_delta"):
+        if baseline is not None:
+            preds = preds + np.asarray(baseline, dtype=float)
+        else:
+            source_col = bundle.get("source_col")
+            if not source_col or source_col not in bundle["feature_cols"]:
+                raise ValueError(
+                    f"SARIMAX delta forecast requires '{source_col}' in feature_cols or passed via baseline"
+                )
+            col_idx = bundle["feature_cols"].index(source_col)
+            preds = preds + X_imp[:, col_idx]
+
+    return preds
+
 
 
 @dataclass
@@ -100,6 +117,7 @@ class BaseMetricModel:
         is_classifier: bool = False,
         source_col: Optional[str] = None,
         train_frac: float = 0.8,
+        predict_delta: bool = False,
     ):
         self.df = df.reset_index(drop=True).copy()
         self.metric_name = metric_name
@@ -107,10 +125,13 @@ class BaseMetricModel:
         self.is_classifier = is_classifier
         self.source_col = source_col or target_col
         self.train_frac = train_frac
+        self.predict_delta = predict_delta and not is_classifier
 
         if target_col not in self.df.columns:
             raise ValueError(f"[{metric_name}] target column '{target_col}' not in dataset")
-
+        if self.predict_delta and self.source_col not in self.df.columns:
+            raise ValueError(f"[{metric_name}] source column '{self.source_col}' required for delta prediction")
+        
         self.feature_cols = self._build_feature_cols(list(feature_cols))
         self._split()
 
@@ -163,12 +184,22 @@ class BaseMetricModel:
         self.y_val = self.df.iloc[self.val_row_indices][self.target_col].astype(float).to_numpy()
         self.naive_train = self.df.iloc[self.train_row_indices][self.source_col].astype(float).to_numpy()
         self.naive_val = self.df.iloc[self.val_row_indices][self.source_col].astype(float).to_numpy()
+        self.y_train_fit = (
+            self.y_train - self.naive_train if self.predict_delta else self.y_train
+        )
         self.n_train, self.n_val = len(self.train_row_indices), len(self.val_row_indices)
 
         logger.info(
             "[%s] time-based split train=%d val=%d features=%s",
             self.metric_name, self.n_train, self.n_val, self.feature_cols,
         )
+
+    def _restore_target(self, y_pred: np.ndarray, baseline: Optional[np.ndarray] = None) -> np.ndarray:
+        """Convert delta predictions back to absolute scale if predict_delta is enabled."""
+        if not self.predict_delta:
+            return y_pred
+        base = self.naive_val if baseline is None else baseline
+        return y_pred + base
 
     def _fit_standardiser(self) -> None:
         # Impute NaN first using train-only statistics (median per column),
@@ -327,7 +358,7 @@ class BaseMetricModel:
                 alphas=list(alphas),
                 cv=TimeSeriesSplit(n_splits=5, gap=FORECAST_HORIZON_HOURS),
             )
-            model.fit(Xtr_std, self.y_train)
+            model.fit(Xtr_std, self.y_train_fit)
             chosen_alpha = float(model.alpha_)
             logger.info(
                 "[%s] RidgeCV selected alpha=%.6f (from %d candidates)",
@@ -339,10 +370,10 @@ class BaseMetricModel:
                 self.metric_name, cv_exc,
             )
             model = Ridge(alpha=1.0, random_state=42)
-            model.fit(Xtr_std, self.y_train)
+            model.fit(Xtr_std, self.y_train_fit)
             chosen_alpha = 1.0
 
-        y_pred = model.predict(Xval_std)
+        y_pred = self._restore_target(model.predict(Xval_std))
         result = self.eval_regressor("ridge", y_pred)
         # Annotate the note with the chosen alpha for traceability.
         result.note = f"{result.note} | alpha={chosen_alpha:.6f}"
@@ -400,7 +431,7 @@ class BaseMetricModel:
                 alphas=list(alphas),
                 cv=TimeSeriesSplit(n_splits=5, gap=FORECAST_HORIZON_HOURS),
             )
-            model.fit(Xtr_std, self.y_train)
+            model.fit(Xtr_std, self.y_train_fit)
             chosen_alpha = float(model.alpha_)
             logger.info(
                 "[%s] RidgePoly(deg=%d)CV selected alpha=%.6f (from %d candidates, %d features)",
@@ -412,10 +443,10 @@ class BaseMetricModel:
                 self.metric_name, cv_exc,
             )
             model = Ridge(alpha=1.0, random_state=42)
-            model.fit(Xtr_std, self.y_train)
+            model.fit(Xtr_std, self.y_train_fit)
             chosen_alpha = 1.0
 
-        y_pred = model.predict(Xval_std)
+        y_pred = self._restore_target(model.predict(Xval_std))
         result = self.eval_regressor("ridge_poly", y_pred)
         result.note = f"{result.note} | alpha={chosen_alpha:.6f} | poly_deg={degree} | n_features={Xtr_poly.shape[1]}"
         # Return the polynomial transformer, the fitted ridge model, and the
@@ -455,8 +486,8 @@ class BaseMetricModel:
         model = RandomForestRegressor(
             n_estimators=n_estimators, max_depth=max_depth, random_state=42
         )
-        model.fit(Xtr, self.y_train)
-        y_pred = model.predict(Xval)
+        model.fit(Xtr, self.y_train_fit)
+        y_pred = self._restore_target(model.predict(Xval))
         return self.eval_regressor("random_forest", y_pred), model
 
     def train_random_forest_tuned(
@@ -524,7 +555,7 @@ class BaseMetricModel:
                     scoring="neg_root_mean_squared_error",
                     random_state=42, n_jobs=-1, verbose=0,
                 )
-                cv.fit(Xtr, self.y_train)
+                cv.fit(Xtr, self.y_train_fit)
                 model_obj = cv.best_estimator_
                 logger.info(
                     "[%s] RF tuned best params: %s (score=%.4f)",
@@ -577,8 +608,8 @@ class BaseMetricModel:
         model = ExtraTreesRegressor(
             n_estimators=n_estimators, max_depth=max_depth, random_state=42
         )
-        model.fit(Xtr, self.y_train)
-        y_pred = model.predict(Xval)
+        model.fit(Xtr, self.y_train_fit)
+        y_pred = self._restore_target(model.predict(Xval))
         return self.eval_regressor("extratrees", y_pred), model
 
     def train_lstm(
@@ -595,10 +626,10 @@ class BaseMetricModel:
             n_features = Xtr.shape[1]
             Xtr_s, Xval_s = self._standardise(Xtr), self._standardise(Xval)
 
-            y_mean = float(np.mean(self.y_train))
-            y_std = float(np.std(self.y_train))
+            y_mean = float(np.mean(self.y_train_fit))
+            y_std = float(np.std(self.y_train_fit))
             y_std = y_std if y_std > 0 else 1.0
-            y_train_s = (self.y_train - y_mean) / y_std
+            y_train_s = (self.y_train_fit - y_mean) / y_std
 
             def windows(X: np.ndarray, start: int) -> np.ndarray:
                 """Sequence i = rows [i-lookback+1 .. i], zero-padded at the very start."""
@@ -653,6 +684,7 @@ class BaseMetricModel:
                 callbacks=[early],
             )
             y_pred = model.predict(Xval3, verbose=0).ravel() * y_std + y_mean
+            y_pred = self._restore_target(y_pred)
             inference_output = keras.layers.Rescaling(scale=y_std, offset=y_mean)(model.output)
             inference_model = keras.Model(model.input, inference_output)
             tf.keras.backend.clear_session()
@@ -705,8 +737,8 @@ class BaseMetricModel:
             reg_lambda=1.0,
             n_jobs=-1,
         )
-        model.fit(Xtr, self.y_train)
-        y_pred = model.predict(Xval)
+        model.fit(Xtr, self.y_train_fit)
+        y_pred = self._restore_target(model.predict(Xval))
         return self.eval_regressor("xgboost", y_pred), model
 
     def train_sarimax(
@@ -728,7 +760,7 @@ class BaseMetricModel:
             Xtr, Xval = self._impute_train_val(self.X_train, self.X_val)
             Xtr_s, Xval_s = self._standardise(Xtr), self._standardise(Xval)
             model = SARIMAX(
-                self.y_train,
+                self.y_train_fit,
                 exog=Xtr_s,
                 order=order,
                 seasonal_order=seasonal_order,
@@ -737,15 +769,21 @@ class BaseMetricModel:
                 enforce_invertibility=False,
             )
             res = model.fit(disp=False, maxiter=100)
+
+            # Use delta actuals when updating the rolling state if predict_delta is active
+            y_val_fit = (
+                self.y_val - self.naive_val if self.predict_delta else self.y_val
+            )
+
             # Rolling forecast: predict `step` hours, then feed the actuals back
             # into the state (no refit) so the forecast never drifts from one
             # fixed state across the whole validation block.
             preds = []
-            for i in range(0, len(self.y_val), step):
-                xb, yb = Xval_s[i:i + step], self.y_val[i:i + step]
+            for i in range(0, len(y_val_fit), step):
+                xb, yb = Xval_s[i:i + step], y_val_fit[i:i + step]
                 preds.append(np.asarray(res.forecast(steps=len(yb), exog=xb), dtype=float))
                 res = res.append(yb, exog=xb, refit=False)
-            y_pred = np.concatenate(preds)
+            y_pred = self._restore_target(np.concatenate(preds))
 
             model_bundle = {
                 "model_type": "sarimax",
@@ -754,6 +792,8 @@ class BaseMetricModel:
                 "x_std": self._x_std,
                 "impute_med": self._impute_med,
                 "feature_cols": self.feature_cols,
+                "predict_delta": self.predict_delta,
+                "source_col": self.source_col,
             }
             return self.eval_regressor("sarimax", y_pred), model_bundle
         except Exception as exc:
@@ -845,6 +885,8 @@ class BaseMetricModel:
             "x_mean": self._x_mean,
             "x_std": self._x_std,
             "feature_cols": self.feature_cols,
+            "predict_delta": self.predict_delta,
+            "source_col": self.source_col,
         }
         register_model(
             metric_name=self.metric_name,
