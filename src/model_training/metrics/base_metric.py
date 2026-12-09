@@ -888,6 +888,13 @@ class BaseMetricModel:
             "predict_delta": self.predict_delta,
             "source_col": self.source_col,
         }
+        extra_metrics = {}
+        if (
+            self.is_classifier
+            and best.brier_score is not None
+            and np.isfinite(best.brier_score)
+        ):
+            extra_metrics["validation_brier_score"] = float(best.brier_score)
         register_model(
             metric_name=self.metric_name,
             model_obj=model_obj,
@@ -895,6 +902,7 @@ class BaseMetricModel:
             higher_is_better=self.is_classifier,
             model_name=f"{self.metric_name}_model",
             scaler_state=scaler_state,
+            extra_metrics=extra_metrics,
         )
 
     def _log_results(self, results: list[EvalResult]) -> None:

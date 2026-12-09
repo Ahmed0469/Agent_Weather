@@ -48,6 +48,7 @@ from model_training.metrics.precipitation import PrecipitationMMModel, RainProba
 from model_training.metrics.temperature import TemperatureModel
 from model_training.metrics.uv_index import UVIndexModel
 from model_training.metrics.wind import WindDirectionModel, WindSpeedModel
+from model_training.drift_detection import register_drift_baseline
 
 load_dotenv()
 
@@ -215,6 +216,7 @@ def main() -> None:
         len(df), len(df.columns), df["timestamp"].min(), df["timestamp"].max(),
     )
 
+    drift_baseline_df = df.copy()
     df = add_targets(df)
 
     results_by_metric: dict = {}
@@ -229,6 +231,7 @@ def main() -> None:
             results_by_metric[name] = []
 
     _summarise(results_by_metric)
+    register_drift_baseline(drift_baseline_df)
     logger.info("Training pipeline complete")
 
 

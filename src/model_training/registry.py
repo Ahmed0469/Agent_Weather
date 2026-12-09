@@ -94,10 +94,11 @@ def _read_current_score(
 def register_model(
     metric_name: str,
     model_obj: Optional[object] = None,
-    score: float = np.nan,
+    score: Optional[float] = np.nan,
     higher_is_better: bool = False,
     model_name: Optional[str] = None,
     scaler_state: Optional[dict] = None,
+    extra_metrics: Optional[dict[str, float]] = None,
 ) -> bool:
     """
     Register a trained model, replacing production only if it beats the current
@@ -117,6 +118,7 @@ def register_model(
     """
     name = model_name or f"{metric_name}_model"
     score = float(score) if score is not None else np.nan
+    metrics = {"validation_score": score, **(extra_metrics or {})}
 
     project = _hopsworks_project()
     if project is not None:
@@ -131,10 +133,10 @@ def register_model(
             mr = project.get_model_registry()
             try:
                 model_ref = mr.sklearn.create_model(
-                    name=name, metrics={"validation_score": score}
+                    name=name, metrics=metrics
                 )
             except Exception:
-                model_ref = mr.create_model(name=name, metrics={"validation_score": score})
+                model_ref = mr.create_model(name=name, metrics=metrics)
             if model_obj is not None:
                 # Hopsworks Model.save() expects a directory path, not the model
                 # object itself. Serialize the model to a temp directory and
@@ -187,6 +189,7 @@ def register_model(
             "metric": "validation_score",
             "higher_is_better": higher_is_better,
             "scaler": scaler_state,
+            **(extra_metrics or {}),
         },
         meta_path,
         compress=3,
