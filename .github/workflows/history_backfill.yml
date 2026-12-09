@@ -1,4 +1,4 @@
-name: Run Feature Pipeline Hourly
+name: Run History Backfill Pipeline
 
 on:
   workflow_dispatch:  # Allow manual runs
