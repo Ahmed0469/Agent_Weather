@@ -46,6 +46,174 @@ logging.basicConfig(
 )
 logger = logging.getLogger("feature_pipeline")
 
+WEATHER_FEATURE_GROUP_NAME = "weather_air_quality_features"
+WEATHER_FEATURE_GROUP_VERSION = 1
+WEATHER_HUDI_PRECOMBINE_KEY = "ingest_time_ns"
+WEATHER_FEATURE_SCHEMA = {
+    "timestamp": "timestamp",
+    "temp_c": "double",
+    "humidity_pct": "bigint",
+    "precip_mm": "double",
+    "rain_prob_pct": "double",
+    "uv_index": "double",
+    "wind_speed_ms": "double",
+    "wind_dir_deg": "double",
+    "pm2_5": "double",
+    "aqi": "bigint",
+    "hour": "bigint",
+    "day_of_week": "bigint",
+    "month": "bigint",
+    "is_weekend": "bigint",
+    "hour_sin": "double",
+    "hour_cos": "double",
+    "month_sin": "double",
+    "month_cos": "double",
+    "wind_dir_sin": "double",
+    "wind_dir_cos": "double",
+    "temp_diff_1h": "double",
+    "temp_diff_3h": "double",
+    "pm2_5_diff_1h": "double",
+    "pm2_5_diff_3h": "double",
+    "humidity_diff_1h": "double",
+    "humidity_diff_3h": "double",
+    "wind_speed_diff_1h": "double",
+    "wind_speed_diff_3h": "double",
+    "uv_diff_1h": "double",
+    "temp_roll_mean_6h": "double",
+    "temp_roll_mean_24h": "double",
+    "pm2_5_roll_mean_6h": "double",
+    "pm2_5_roll_mean_24h": "double",
+    "humidity_roll_mean_6h": "double",
+    "humidity_roll_mean_24h": "double",
+    "wind_speed_roll_mean_6h": "double",
+    "wind_speed_roll_mean_24h": "double",
+    "precip_roll_sum_6h": "double",
+    "precip_roll_sum_24h": "double",
+    "pm2_5_roll_std_6h": "double",
+    "temp_roll_std_6h": "double",
+    "pollution_dispersion_idx": "double",
+    "temp_humidity_index": "double",
+    WEATHER_HUDI_PRECOMBINE_KEY: "bigint",
+}
+WEATHER_INPUT_COLUMNS = [
+    name for name in WEATHER_FEATURE_SCHEMA if name != WEATHER_HUDI_PRECOMBINE_KEY
+]
+
+
+def prepare_weather_features(features_df: pd.DataFrame) -> pd.DataFrame:
+    """Validate features and attach Karachi timezone before Hopsworks writes."""
+    if not features_df.columns.is_unique:
+        raise ValueError("Weather features contain duplicate column names.")
+
+    expected_columns = WEATHER_INPUT_COLUMNS
+    missing = [column for column in expected_columns if column not in features_df]
+    extra = [column for column in features_df if column not in expected_columns]
+    if missing or extra:
+        raise ValueError(
+            f"Weather feature columns do not match the Hopsworks schema; "
+            f"missing={missing}, extra={extra}."
+        )
+    if features_df.empty:
+        raise ValueError("Cannot save an empty weather feature DataFrame.")
+
+    prepared = features_df.loc[:, expected_columns].copy()
+    if pd.api.types.is_numeric_dtype(prepared["timestamp"].dtype):
+        raise ValueError(
+            "Weather timestamps must be datetime values, not numeric epoch values."
+        )
+    timestamps = pd.to_datetime(prepared["timestamp"], errors="raise")
+    if not pd.api.types.is_datetime64_any_dtype(timestamps.dtype):
+        raise ValueError("Weather timestamps must have one consistent timezone.")
+    if timestamps.isna().any():
+        raise ValueError("Weather timestamps cannot be null.")
+    if isinstance(timestamps.dtype, pd.DatetimeTZDtype):
+        timestamps = timestamps.dt.tz_convert(KARACHI_TZ)
+    else:
+        timestamps = timestamps.dt.tz_localize(KARACHI_TZ)
+    prepared["timestamp"] = timestamps.astype(
+        pd.DatetimeTZDtype(unit="ms", tz=KARACHI_TZ)
+    )
+
+    integer_columns = [
+        name for name, feature_type in WEATHER_FEATURE_SCHEMA.items()
+        if feature_type == "bigint" and name != WEATHER_HUDI_PRECOMBINE_KEY
+    ]
+    for column in integer_columns:
+        values = pd.to_numeric(prepared[column], errors="raise")
+        if values.isna().any() or (values % 1 != 0).any():
+            raise ValueError(
+                f"Weather feature {column!r} must contain non-null integers."
+            )
+        prepared[column] = values.astype("int64")
+
+    for column, feature_type in WEATHER_FEATURE_SCHEMA.items():
+        if feature_type == "double":
+            prepared[column] = pd.to_numeric(
+                prepared[column], errors="raise"
+            ).astype("float64")
+
+    prepared[WEATHER_HUDI_PRECOMBINE_KEY] = np.full(
+        len(prepared), time.time_ns(), dtype="int64"
+    )
+    return prepared
+
+
+def hopsworks_timestamps_to_karachi_naive(values: pd.Series) -> pd.Series:
+    """Interpret Hopsworks-naive timestamps as UTC and return Karachi wall time."""
+    timestamps = pd.to_datetime(values, errors="raise")
+    if not pd.api.types.is_datetime64_any_dtype(timestamps.dtype):
+        raise ValueError("Hopsworks timestamps must have one consistent timezone.")
+    if timestamps.isna().any():
+        raise ValueError("Hopsworks timestamps cannot be null.")
+    if not isinstance(timestamps.dtype, pd.DatetimeTZDtype):
+        timestamps = timestamps.dt.tz_localize(timezone.utc)
+    return (
+        timestamps.dt.tz_convert(KARACHI_TZ)
+        .dt.tz_localize(None)
+        .astype("datetime64[ms]")
+    )
+
+
+def get_or_create_weather_feature_group(
+    feature_store,
+    feature_group_name: str = WEATHER_FEATURE_GROUP_NAME,
+    feature_group_version: int = WEATHER_FEATURE_GROUP_VERSION,
+):
+    """Create the weather group with its declared schema and reject drift."""
+    from hsfs import feature
+
+    schema = [
+        feature.Feature(name=name, type=feature_type)
+        for name, feature_type in WEATHER_FEATURE_SCHEMA.items()
+    ]
+    feature_group = feature_store.get_or_create_feature_group(
+        name=feature_group_name,
+        version=feature_group_version,
+        features=schema,
+        primary_key=["timestamp"],
+        hudi_precombine_key=WEATHER_HUDI_PRECOMBINE_KEY,
+        event_time="timestamp",
+        description="Weather and air quality features from Open-Meteo and OpenAQ",
+        online_enabled=False,
+        time_travel_format="HUDI",
+    )
+    actual_schema = {
+        column.name: (column.type or "").lower()
+        for column in feature_group.schema
+    }
+    expected_schema = {
+        name: feature_type.lower()
+        for name, feature_type in WEATHER_FEATURE_SCHEMA.items()
+    }
+    if actual_schema != expected_schema:
+        raise ValueError(
+            f"Hopsworks feature group {feature_group_name!r} "
+            f"v{feature_group_version} has schema {actual_schema}, "
+            f"expected {expected_schema}. No rows were written; recreate the "
+            f"feature group with the expected schema before retrying."
+        )
+    return feature_group
+
 
 # ---------------------------------------------------------------------------
 # HTTP retry helper
@@ -823,8 +991,8 @@ def build_features(raw: Dict[str, Any]) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 def save_to_hopsworks(
     features_df: pd.DataFrame,
-    feature_group_name: str = "weather_air_quality_features",
-    feature_group_version: int = 1,
+    feature_group_name: str = WEATHER_FEATURE_GROUP_NAME,
+    feature_group_version: int = WEATHER_FEATURE_GROUP_VERSION,
     batch_size: int = 10000,
 ) -> bool:
     """
@@ -851,8 +1019,13 @@ def save_to_hopsworks(
     Returns
     -------
     bool
-        True if save succeeded, False otherwise.
+        True on success, False when the optional Hopsworks client or credentials
+        are missing. Validation and write failures are raised.
     """
+    prepared_features = prepare_weather_features(features_df)
+    if batch_size <= 0:
+        raise ValueError("batch_size must be greater than zero.")
+
     try:
         import hopsworks
     except ImportError:
@@ -899,19 +1072,14 @@ def save_to_hopsworks(
         )
         fs = project.get_feature_store()
 
-        # Get or create the feature group (single method in the new API)
-        fg = fs.get_or_create_feature_group(
-            name=feature_group_name,
-            version=feature_group_version,
-            primary_key=["timestamp"],
-            event_time="timestamp",
-            description="Weather and air quality features from Open-Meteo and OpenAQ",
-            online_enabled=False,
-            time_travel_format="HUDI",
+        fg = get_or_create_weather_feature_group(
+            fs,
+            feature_group_name=feature_group_name,
+            feature_group_version=feature_group_version,
         )
 
         # Insert in batches to avoid timeouts with large DataFrames
-        total_rows = len(features_df)
+        total_rows = len(prepared_features)
         num_batches = (total_rows + batch_size - 1) // batch_size
 
         logger.info(
@@ -921,12 +1089,7 @@ def save_to_hopsworks(
         for i in range(num_batches):
             start_idx = i * batch_size
             end_idx = min(start_idx + batch_size, total_rows)
-            batch_df = features_df.iloc[start_idx:end_idx]
-
-            ts = pd.to_datetime(batch_df["timestamp"])
-            if getattr(ts.dt, "tz", None) is not None:
-                ts = ts.dt.tz_convert(KARACHI_TZ).dt.tz_localize(None)
-            batch_df["timestamp"] = ts.astype("datetime64[ms]").astype("int64")
+            batch_df = prepared_features.iloc[start_idx:end_idx].copy()
 
             fg.insert(batch_df)
             logger.info(
@@ -940,9 +1103,9 @@ def save_to_hopsworks(
         )
         return True
 
-    except Exception as exc:
-        logger.error(f"Hopsworks save failed: {exc}")
-        return False
+    except Exception:
+        logger.exception("Hopsworks save failed")
+        raise
 
 
 def _clean_secret(val: Optional[str]) -> Optional[str]:
@@ -953,8 +1116,8 @@ def _clean_secret(val: Optional[str]) -> Optional[str]:
 
 
 def load_last_day_from_hopsworks(
-    feature_group_name: str = "weather_air_quality_features",
-    feature_group_version: int = 1,
+    feature_group_name: str = WEATHER_FEATURE_GROUP_NAME,
+    feature_group_version: int = WEATHER_FEATURE_GROUP_VERSION,
 ) -> Optional[Dict[str, Any]]:
     """
     Read the Hopsworks feature group and return the feature row for the same
@@ -1004,10 +1167,7 @@ def load_last_day_from_hopsworks(
         return None
 
     df = df.copy()
-    ts = pd.to_datetime(df["timestamp"])
-    if getattr(ts.dt, "tz", None) is not None:
-        ts = ts.dt.tz_convert(KARACHI_TZ).dt.tz_localize(None)
-    df["timestamp"] = ts
+    df["timestamp"] = hopsworks_timestamps_to_karachi_naive(df["timestamp"])
 
     now_khi = pd.Timestamp.now(tz=KARACHI_TZ).floor("h").tz_localize(None)
     target = now_khi - pd.Timedelta(days=1)

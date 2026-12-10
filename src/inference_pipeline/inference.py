@@ -27,6 +27,11 @@ from model_training.metrics.base_metric import (
     forecast_sarimax,
 )
 from model_training.metrics.wind import decode_wind_direction
+from feature_pipeline.feature_pipeline import (
+    WEATHER_FEATURE_GROUP_NAME,
+    WEATHER_FEATURE_GROUP_VERSION,
+    hopsworks_timestamps_to_karachi_naive,
+)
 
 logger = logging.getLogger("inference")
 logging.basicConfig(
@@ -34,8 +39,8 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 
-FEATURE_GROUP_NAME = "weather_air_quality_features"
-FEATURE_GROUP_VERSION = 1
+FEATURE_GROUP_NAME = WEATHER_FEATURE_GROUP_NAME
+FEATURE_GROUP_VERSION = WEATHER_FEATURE_GROUP_VERSION
 FORECAST_LEDGER_NAME = "forecast_ledger"
 FORECAST_LEDGER_VERSION = 1
 
@@ -112,7 +117,9 @@ def fetch_latest_features(project) -> pd.DataFrame:
         )
 
     features = features.copy()
-    features["timestamp"] = pd.to_datetime(features["timestamp"], errors="raise")
+    features["timestamp"] = hopsworks_timestamps_to_karachi_naive(
+        features["timestamp"]
+    )
     features = features.sort_values("timestamp", kind="stable").reset_index(drop=True)
     logger.info(
         "Fetched %d rows from Hopsworks feature group '%s'; latest at %s",

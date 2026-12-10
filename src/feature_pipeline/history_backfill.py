@@ -1077,19 +1077,6 @@ def main():
         if col in df.columns:
             print(f"  {col:20s}: mean={df[col].mean():.2f}, min={df[col].min():.2f}, max={df[col].max():.2f}")
 
-    # ------------------------------------------------------------------
-    # Cast dtypes to match Hopsworks feature group schema
-    # Pandas infers bigint from whole-number API values, but Hopsworks
-    # expects double for humidity/wind_dir and bigint (int64) for
-    # hour/day_of_week/month.
-    # ------------------------------------------------------------------
-    for col in ("humidity_pct", "wind_dir_deg"):
-        if col in df.columns:
-            df[col] = df[col].astype("float64")
-    for col in ("hour", "day_of_week", "month"):
-        if col in df.columns:
-            df[col] = df[col].astype("int64")
-
     # Save to Hopsworks Feature Store
     save_to_hopsworks(df)
 

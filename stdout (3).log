@@ -1,0 +1,137 @@
+
+
+==================================
+Logs for EXECUTOR on node worker.Executor Id: 1
+============================================================================================== 
+# WARNING: Unable to get Instrumentation. Dynamic Attach failed. You may add this JAR as -javaagent manually, or supply -Djdk.attach.allowAttachSelf
+# WARNING: Unable to attach Serviceability Agent. You can try again with escalated privileges. Two options: a) use -Djol.tryWithSudo=true to try with sudo; b) echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope
+
+
+==================================
+Logs for DRIVER on node worker.
+============================================================================================== 
+2026-12-10 20:19:53,091 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID HopsworksInternalClient: Trust store path: /srv/hops/certificates/t_certificate
+2026-12-10 20:19:53,194 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID HopsworksConnectionBase: Getting information for project name: Agent_Weather_10pearls
+2026-12-10 20:19:53,206 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID ProjectApi: Sending metadata request: /hopsworks-api/api/project/getProjectInfo/Agent_Weather_10pearls
+2026-12-10 20:19:53,714 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID FeatureStoreApi: Sending metadata request: /hopsworks-api/api/project/60536/featurestores/agent_weather_10pearls_featurestore
+2026-12-10 20:19:53,929 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID FeatureGroupApi: Sending metadata request: /hopsworks-api/api/project/60536/featurestores/48196/featuregroups/weather_air_quality_features?version=1
+2026-12-10 20:19:54,188 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID MainClass: Hsfs utils write options: {wait_for_online_ingestion=false, wait_for_job=false}
+2026-12-10 20:19:58,789 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID SslContext: Default SSL endpoint verification has been disabled:  -Dio.netty.handler.ssl.defaultEndpointVerificationAlgorithm="NONE"
+2026-12-10 20:20:07,735 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID StorageConnectorApi: Sending metadata request: /hopsworks-api/api/project/60536/featurestores/48196/storageconnectors/kafka_connector/byok?external=false
+2026-12-10 20:20:07,851 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID KafkaApi: Sending metadata request: /hopsworks-api/api/project/60536/featurestores/48196/kafka/subjects/weather_air_quality_features_1/versions/latest
+2026-12-10 20:20:08,710 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID DeltaStreamerConfig: Starting DeltaStreamer sync with config: org.apache.hudi.utilities.streamer.HoodieStreamer@262d72a
+2026-12-10 20:20:14,327 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID log: Logging initialized @26831ms to io.hops.hudi.org.apache.jetty.util.log.Slf4jLog
+2026-12-10 20:20:14,533 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Javalin: 
+       __                      __ _            __ __
+      / /____ _ _   __ ____ _ / /(_)____      / // /
+ __  / // __ `/| | / // __ `// // // __ \    / // /_
+/ /_/ // /_/ / | |/ // /_/ // // // / / /   /__  __/
+\____/ \__,_/  |___/ \__,_//_//_//_/ /_/      /_/
+
+          https://javalin.io/documentation
+
+2026-12-10 20:20:14,538 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Javalin: Starting Javalin ...
+2026-12-10 20:20:14,544 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Javalin: You are running Javalin 4.6.7 (released October 24, 2022. Your Javalin version is 1508 days old. Consider checking for a newer version.).
+2026-12-10 20:20:14,613 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Server: jetty-9.4.57.v20241219; built: 2025-01-08T21:24:30.412Z; git: df524e6b29271c2e09ba9aea83c18dc9db464a31; jvm 17.0.21.1+2-1-26.04.1-Ubuntu
+2026-12-10 20:20:14,690 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Server: Started @27194ms
+2026-12-10 20:20:14,690 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Javalin: Listening on http://localhost:45093/
+2026-12-10 20:20:14,690 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Javalin: Javalin started in 157ms \o/
+2026-12-10 20:20:15,119 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Javalin: 
+       __                      __ _            __ __
+      / /____ _ _   __ ____ _ / /(_)____      / // /
+ __  / // __ `/| | / // __ `// // // __ \    / // /_
+/ /_/ // /_/ / | |/ // /_/ // // // / / /   /__  __/
+\____/ \__,_/  |___/ \__,_//_//_//_/ /_/      /_/
+
+          https://javalin.io/documentation
+
+2026-12-10 20:20:15,119 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Javalin: Starting Javalin ...
+2026-12-10 20:20:15,119 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Javalin: You are running Javalin 4.6.7 (released October 24, 2022. Your Javalin version is 1508 days old. Consider checking for a newer version.).
+2026-12-10 20:20:15,120 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Server: jetty-9.4.57.v20241219; built: 2025-01-08T21:24:30.412Z; git: df524e6b29271c2e09ba9aea83c18dc9db464a31; jvm 17.0.21.1+2-1-26.04.1-Ubuntu
+2026-12-10 20:20:15,122 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Server: Started @27627ms
+2026-12-10 20:20:15,122 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Javalin: Listening on http://localhost:41533/
+2026-12-10 20:20:15,122 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Javalin: Javalin started in 3ms \o/
+2026-12-10 20:20:15,732 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Javalin: Stopping Javalin ...
+2026-12-10 20:20:15,739 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Javalin: Javalin has stopped
+# WARNING: Unable to get Instrumentation. Dynamic Attach failed. You may add this JAR as -javaagent manually, or supply -Djdk.attach.allowAttachSelf
+# WARNING: Unable to attach Serviceability Agent. You can try again with escalated privileges. Two options: a) use -Djol.tryWithSudo=true to try with sudo; b) echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope
+2026-12-10 20:20:35,820 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Javalin: 
+       __                      __ _            __ __
+      / /____ _ _   __ ____ _ / /(_)____      / // /
+ __  / // __ `/| | / // __ `// // // __ \    / // /_
+/ /_/ // /_/ / | |/ // /_/ // // // / / /   /__  __/
+\____/ \__,_/  |___/ \__,_//_//_//_/ /_/      /_/
+
+          https://javalin.io/documentation
+
+2026-12-10 20:20:35,820 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Javalin: Starting Javalin ...
+2026-12-10 20:20:35,821 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Javalin: You are running Javalin 4.6.7 (released October 24, 2022. Your Javalin version is 1508 days old. Consider checking for a newer version.).
+2026-12-10 20:20:35,821 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Server: jetty-9.4.57.v20241219; built: 2025-01-08T21:24:30.412Z; git: df524e6b29271c2e09ba9aea83c18dc9db464a31; jvm 17.0.21.1+2-1-26.04.1-Ubuntu
+2026-12-10 20:20:35,824 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Server: Started @48328ms
+2026-12-10 20:20:35,824 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Javalin: Listening on http://localhost:38485/
+2026-12-10 20:20:35,824 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Javalin: Javalin started in 4ms \o/
+2026-12-10 20:20:49,079 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Javalin: Stopping Javalin ...
+2026-12-10 20:20:49,080 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID Javalin: Javalin has stopped
+2026-12-10 20:20:49,081 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID DeltaStreamerConfig: Error during DeltaStreamer syncJob aborted due to stage failure: Task 0 in stage 14.0 failed 4 times, most recent failure: Lost task 0.3 in stage 14.0 (TID 46) (10.240.57.119 executor 1): org.apache.hudi.exception.HoodieUpsertException: Error upserting bucketType UPDATE for partition :0
+	at org.apache.hudi.table.action.commit.BaseSparkCommitActionExecutor.handleUpsertPartition(BaseSparkCommitActionExecutor.java:365)
+	at org.apache.hudi.table.action.commit.BaseSparkCommitActionExecutor.lambda$mapPartitionsAsRDD$e664f7e$1(BaseSparkCommitActionExecutor.java:298)
+	at org.apache.spark.api.java.JavaRDDLike.$anonfun$mapPartitionsWithIndex$1(JavaRDDLike.scala:103)
+	at org.apache.spark.api.java.JavaRDDLike.$anonfun$mapPartitionsWithIndex$1$adapted(JavaRDDLike.scala:103)
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2(RDD.scala:918)
+	at org.apache.spark.rdd.RDD.$anonfun$mapPartitionsWithIndex$2$adapted(RDD.scala:918)
+	at org.apache.spark.rdd.MapPartitionsRDD.compute(MapPartitionsRDD.scala:52)
+	at org.apache.spark.rdd.RDD.computeOrReadCheckpoint(RDD.scala:374)
+	at org.apache.spark.rdd.RDD.iterator(RDD.scala:338)
+	at org.apache.spark.rdd.MapPartitionsRDD.compute(MapPartitionsRDD.scala:52)
+	at org.apache.spark.rdd.RDD.computeOrReadCheckpoint(RDD.scala:374)
+	at org.apache.spark.rdd.RDD.$anonfun$getOrCompute$1(RDD.scala:388)
+	at org.apache.spark.storage.BlockManager.$anonfun$getOrElseUpdate$1(BlockManager.scala:1412)
+	at org.apache.spark.storage.BlockManager.$anonfun$doPutIterator$1(BlockManager.scala:1676)
+	at org.apache.spark.storage.BlockManager.org$apache$spark$storage$BlockManager$$doPut(BlockManager.scala:1585)
+	at org.apache.spark.storage.BlockManager.doPutIterator(BlockManager.scala:1650)
+	at org.apache.spark.storage.BlockManager.getOrElseUpdate(BlockManager.scala:1429)
+	at org.apache.spark.storage.BlockManager.getOrElseUpdateRDDBlock(BlockManager.scala:1383)
+	at org.apache.spark.rdd.RDD.getOrCompute(RDD.scala:386)
+	at org.apache.spark.rdd.RDD.iterator(RDD.scala:336)
+	at org.apache.spark.rdd.MapPartitionsRDD.compute(MapPartitionsRDD.scala:52)
+	at org.apache.spark.rdd.RDD.computeOrReadCheckpoint(RDD.scala:374)
+	at org.apache.spark.rdd.RDD.iterator(RDD.scala:338)
+	at org.apache.spark.scheduler.ShuffleMapTask.runTask(ShuffleMapTask.scala:107)
+	at org.apache.spark.scheduler.ShuffleMapTask.runTask(ShuffleMapTask.scala:54)
+	at org.apache.spark.TaskContext.runTaskWithListeners(TaskContext.scala:180)
+	at org.apache.spark.scheduler.Task.run(Task.scala:147)
+	at org.apache.spark.executor.Executor$TaskRunner.$anonfun$run$4(Executor.scala:873)
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally(SparkErrorUtils.scala:86)
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally$(SparkErrorUtils.scala:83)
+	at org.apache.spark.util.Utils$.tryWithSafeFinally(Utils.scala:97)
+	at org.apache.spark.executor.Executor$TaskRunner.run(Executor.scala:876)
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1136)
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:635)
+	at java.base/java.lang.Thread.run(Thread.java:840)
+Caused by: java.lang.ClassCastException: class java.time.Instant cannot be cast to class java.lang.Long (java.time.Instant and java.lang.Long are in module java.base of loader 'bootstrap')
+	at java.base/java.lang.Long.compareTo(Long.java:71)
+	at org.apache.hudi.common.table.read.BufferedRecordMergerFactory.shouldKeepNewerRecord(BufferedRecordMergerFactory.java:492)
+	at org.apache.hudi.common.table.read.BufferedRecordMergerFactory.access$100(BufferedRecordMergerFactory.java:41)
+	at org.apache.hudi.common.table.read.BufferedRecordMergerFactory$EventTimeRecordMerger.finalMerge(BufferedRecordMergerFactory.java:193)
+	at org.apache.hudi.common.table.read.buffer.FileGroupRecordBuffer.hasNextBaseRecord(FileGroupRecordBuffer.java:240)
+	at org.apache.hudi.common.table.read.buffer.KeyBasedFileGroupRecordBuffer.hasNextBaseRecord(KeyBasedFileGroupRecordBuffer.java:138)
+	at org.apache.hudi.common.table.read.buffer.KeyBasedFileGroupRecordBuffer.doHasNext(KeyBasedFileGroupRecordBuffer.java:147)
+	at org.apache.hudi.common.table.read.buffer.FileGroupRecordBuffer.hasNext(FileGroupRecordBuffer.java:152)
+	at org.apache.hudi.common.table.read.HoodieFileGroupReader.hasNext(HoodieFileGroupReader.java:247)
+	at org.apache.hudi.common.table.read.HoodieFileGroupReader$HoodieFileGroupReaderIterator.hasNext(HoodieFileGroupReader.java:334)
+	at org.apache.hudi.common.util.collection.MappingIterator.hasNext(MappingIterator.java:39)
+	at org.apache.hudi.io.FileGroupReaderBasedMergeHandle.doMerge(FileGroupReaderBasedMergeHandle.java:271)
+	at org.apache.hudi.io.IOUtils.runMerge(IOUtils.java:120)
+	at org.apache.hudi.table.action.commit.BaseSparkCommitActionExecutor.handleUpdate(BaseSparkCommitActionExecutor.java:392)
+	at org.apache.hudi.table.action.commit.BaseSparkCommitActionExecutor.handleUpsertPartition(BaseSparkCommitActionExecutor.java:358)
+	... 34 more
+
+Driver stacktrace: org.apache.hudi.exception.HoodieUpsertException: Error upserting bucketType UPDATE for partition :0
+2026-12-10 20:20:49,082 INFO agent_weather_10pearls,weather_air_quality_features_1_offline_fg_materialization,85417,**APPID MainClass: Closing spark session...
+
+
+==================================
+Logs for EXECUTOR on node worker.Executor Id: 2
+============================================================================================== 
+# WARNING: Unable to get Instrumentation. Dynamic Attach failed. You may add this JAR as -javaagent manually, or supply -Djdk.attach.allowAttachSelf
+# WARNING: Unable to attach Serviceability Agent. You can try again with escalated privileges. Two options: a) use -Djol.tryWithSudo=true to try with sudo; b) echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope

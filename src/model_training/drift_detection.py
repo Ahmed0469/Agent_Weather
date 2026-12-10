@@ -23,11 +23,16 @@ for path in (str(SRC_ROOT), str(REPO_ROOT)):
         sys.path.insert(0, path)
 
 from model_training.registry import _hopsworks_project
+from feature_pipeline.feature_pipeline import (
+    WEATHER_FEATURE_GROUP_NAME,
+    WEATHER_FEATURE_GROUP_VERSION,
+    hopsworks_timestamps_to_karachi_naive,
+)
 
 logger = logging.getLogger("drift_detection")
 
-FEATURE_GROUP_NAME = "weather_air_quality_features"
-FEATURE_GROUP_VERSION = 1
+FEATURE_GROUP_NAME = WEATHER_FEATURE_GROUP_NAME
+FEATURE_GROUP_VERSION = WEATHER_FEATURE_GROUP_VERSION
 FORECAST_GROUP_NAME = "forecast_ledger"
 FORECAST_GROUP_VERSION = 1
 DRIFT_LOG_GROUP_NAME = "drift_log"
@@ -216,7 +221,9 @@ def _load_recent_features(project) -> tuple[pd.DataFrame, pd.DataFrame]:
         raise ValueError(f"Hopsworks feature group {FEATURE_GROUP_NAME!r} has no 'timestamp' column")
 
     features = features.copy()
-    features["timestamp"] = _karachi_timestamps(features["timestamp"])
+    features["timestamp"] = hopsworks_timestamps_to_karachi_naive(
+        features["timestamp"]
+    )
     features = features.sort_values("timestamp", kind="stable")
 
     cutoff = features["timestamp"].max() - pd.Timedelta(hours=WINDOW_HOURS)

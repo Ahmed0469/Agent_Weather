@@ -49,11 +49,16 @@ from model_training.metrics.temperature import TemperatureModel
 from model_training.metrics.uv_index import UVIndexModel
 from model_training.metrics.wind import WindDirectionModel, WindSpeedModel
 from model_training.drift_detection import register_drift_baseline
+from feature_pipeline.feature_pipeline import (
+    WEATHER_FEATURE_GROUP_NAME,
+    WEATHER_FEATURE_GROUP_VERSION,
+    hopsworks_timestamps_to_karachi_naive,
+)
 
 load_dotenv()
 
-FEATURE_GROUP_NAME = "weather_air_quality_features"
-FEATURE_GROUP_VERSION = 1
+FEATURE_GROUP_NAME = WEATHER_FEATURE_GROUP_NAME
+FEATURE_GROUP_VERSION = WEATHER_FEATURE_GROUP_VERSION
 CSV_FALLBACK = REPO_ROOT / "weather_historical_features.csv"
 
 # One entry per metric: (display name, model class, target column).
@@ -106,6 +111,9 @@ def load_from_hopsworks() -> pd.DataFrame | None:
         fs = project.get_feature_store()
         fg = fs.get_feature_group(name=FEATURE_GROUP_NAME, version=FEATURE_GROUP_VERSION)
         df = fg.read()
+        if df is not None and not df.empty and "timestamp" in df.columns:
+            df = df.copy()
+            df["timestamp"] = hopsworks_timestamps_to_karachi_naive(df["timestamp"])
         logger.info("Loaded %d rows from Hopsworks feature group '%s'", len(df), FEATURE_GROUP_NAME)
         return df
     except Exception as exc:
