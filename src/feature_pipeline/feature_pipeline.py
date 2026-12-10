@@ -923,6 +923,11 @@ def save_to_hopsworks(
             end_idx = min(start_idx + batch_size, total_rows)
             batch_df = features_df.iloc[start_idx:end_idx]
 
+            ts = pd.to_datetime(batch_df["timestamp"])
+            if getattr(ts.dt, "tz", None) is not None:
+                ts = ts.dt.tz_convert(KARACHI_TZ).dt.tz_localize(None)
+            batch_df["timestamp"] = ts.astype("datetime64[ms]").astype("int64")
+
             fg.insert(batch_df)
             logger.info(
                 f"  Batch {i + 1}/{num_batches}: inserted {len(batch_df)} rows "

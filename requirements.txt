@@ -3,7 +3,7 @@ requests
 dotenv
 hopsworks[python]
 deltalake
-scikit-learn>=1.3
+scikit-learn==1.9.1
 tensorflow>=2.13
 statsmodels>=0.14
 xgboost
