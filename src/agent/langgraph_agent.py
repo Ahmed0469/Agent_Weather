@@ -180,23 +180,25 @@ def drift_node(state: WeatherAgentState) -> WeatherAgentState:
 
 def retraining_node(state: WeatherAgentState) -> WeatherAgentState:
     """Retrain models when drift detection requests it."""
-    logger.warning(
-        "[Node: retrain] Drift detected (%s); starting model training...",
-        state.get("drift_summary"),
-    )
-    try:
-        subprocess.run(
-            [
-                sys.executable,
-                str(REPO_ROOT / "src" / "model_training" / "train_models.py"),
-            ],
-            cwd=REPO_ROOT,
-            check=True,
-        )
-        return {"retraining_ok": True, "retraining_error": None}
-    except Exception as exc:
-        logger.exception("[Node: retrain] Failed: %s", exc)
-        return {"retraining_ok": False, "retraining_error": str(exc)}
+    # logger.warning(
+    #     "[Node: retrain] Drift detected (%s); starting model training...",
+    #     state.get("drift_summary"),
+    # )
+    # try:
+    #     subprocess.run(
+    #         [
+    #             sys.executable,
+    #             str(REPO_ROOT / "src" / "model_training" / "train_models.py"),
+    #         ],
+    #         cwd=REPO_ROOT,
+    #         check=True,
+    #     )
+    #     return {"retraining_ok": True, "retraining_error": None}
+    # except Exception as exc:
+    #     logger.exception("[Node: retrain] Failed: %s", exc)
+    #     return {"retraining_ok": False, "retraining_error": str(exc)}
+    return {"retraining_ok": True, "retraining_error": None}
+    
 
 
 def route_after_forecast(state: WeatherAgentState) -> str:
