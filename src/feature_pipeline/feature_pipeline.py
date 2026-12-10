@@ -904,6 +904,7 @@ def save_to_hopsworks(
             name=feature_group_name,
             version=feature_group_version,
             primary_key=["timestamp"],
+            event_time="timestamp",
             description="Weather and air quality features from Open-Meteo and OpenAQ",
             online_enabled=False,
             time_travel_format="HUDI",
