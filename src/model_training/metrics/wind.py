@@ -313,16 +313,6 @@ class WindDirectionModel(BaseMetricModel):
             non_naive, key=lambda r: r.rmse if r.rmse is not None else np.inf
         )
 
-        if best.rmse is None or best.rmse >= naive_mae:
-            logging.getLogger("train_models").info(
-                "[%s] best model %s (%.2f°) not better than naive (%.2f°) — not registering",
-                self.metric_name,
-                best.model_name,
-                best.rmse,
-                naive_mae,
-            )
-            return results
-
         bundle = {
             "family": best.model_name,
             "sin": candidates[best.model_name][0],

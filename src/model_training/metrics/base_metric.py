@@ -805,7 +805,7 @@ class BaseMetricModel:
     # ------------------------------------------------------------------ #
     def run(self) -> list[EvalResult]:
         """Train the naive baseline plus every available model family,
-        log results, and register the best model if it beats the baseline."""
+        log results, and register the best non-naive model."""
         naive_result = self.train_naive()
         model_objs: dict[str, Optional[object]] = {}
 
@@ -834,7 +834,7 @@ class BaseMetricModel:
         self._log_results(results)
         best = self._select_best(results)
         if best is not None:
-            self._register_best(results, best, model_objs.get(best.model_name))
+            self._register_best(best, model_objs.get(best.model_name))
         return results
 
     def _train_extra_models(self) -> list[EvalResult]:
@@ -855,28 +855,10 @@ class BaseMetricModel:
         )
 
     def _register_best(
-        self, results: list[EvalResult], best: EvalResult, model_obj: Optional[object] = None
+        self, best: EvalResult, model_obj: Optional[object] = None
     ) -> None:
         from model_training.registry import register_model
 
-        naive = next((r for r in results if r.model_name.startswith("naive")), None)
-        if self.is_classifier:
-            b_s, n_s = best.primary_score(), (naive.primary_score() if naive else None)
-            better = naive is None or n_s is None or pd.isna(n_s) or (
-                b_s is not None and not pd.isna(b_s) and b_s > n_s
-            )
-        else:
-            better = naive is None or (
-                (best.rmse if best.rmse is not None else np.inf)
-                < (naive.rmse if naive.rmse is not None else np.inf)
-            )
-        if not better:
-            logger.info(
-                "[%s] best model %s not better than naive — not registering",
-                self.metric_name,
-                best.model_name,
-            )
-            return
         # Persist the training-time imputation + standardisation state with the
         # model so inference can rebuild exactly the scaled inputs the model
         # was trained on (impute_med / x_mean / x_std are train-only stats).

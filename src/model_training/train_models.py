@@ -13,8 +13,8 @@ Steps
    time-based 80/20 train/validation split (no shuffling), trains the
    available model families (statistical SARIMAX, classical ML Ridge /
    Random Forest, deep-learning LSTM), compares them against a naive t-24h
-   baseline, and registers the best model in the Hopsworks Model Registry
-   only when it beats the baseline / incumbent.
+   baseline, and registers the best non-naive model when it improves on the
+   current registered model.
 
 Metrics predicted
 -----------------
