@@ -225,8 +225,8 @@ def build_graph():
 
     workflow.add_node("ingest", ingestion_node)
     workflow.add_node("forecast", forecast_node)
-    workflow.add_node("drift", drift_node)
-    workflow.add_node("retrain", retraining_node)
+    # workflow.add_node("drift", drift_node)
+    # workflow.add_node("retrain", retraining_node)
 
     workflow.set_entry_point("ingest")
     workflow.add_conditional_edges(
@@ -237,23 +237,23 @@ def build_graph():
             END: END,
         },
     )
-    workflow.add_conditional_edges(
-        "forecast",
-        route_after_forecast,
-        {
-            "drift": "drift",
-            END: END,
-        },
-    )
-    workflow.add_conditional_edges(
-        "drift",
-        route_after_drift,
-        {
-            "retrain": "retrain",
-            END: END,
-        },
-    )
-    workflow.add_edge("retrain", END)
+    # workflow.add_conditional_edges(
+    #     "forecast",
+    #     route_after_forecast,
+    #     {
+    #         "drift": "drift",
+    #         END: END,
+    #     },
+    # )
+    # workflow.add_conditional_edges(
+    #     "drift",
+    #     route_after_drift,
+    #     {
+    #         "retrain": "retrain",
+    #         END: END,
+    #     },
+    # )
+    # workflow.add_edge("retrain", END)
 
     return workflow.compile()
 
