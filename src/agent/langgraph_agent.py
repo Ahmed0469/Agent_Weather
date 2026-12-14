@@ -1,4 +1,4 @@
-"""LangGraph pipeline connecting hourly data ingestion and the Forecast Agent."""
+"""LangGraph pipeline connecting hourly data ingestion, Forecast Agent, drift detection, and retraining."""
 
 from __future__ import annotations
 
@@ -23,8 +23,6 @@ load_dotenv()
 
 from inference_pipeline.inference import run_inference
 from drift_detection.drift_detection import main as run_drift_detection
-
-# Update module path if your ingestion file has a different filename
 from feature_pipeline.feature_pipeline import KARACHI_TZ, run_ingestion
 
 logger = logging.getLogger("agent_graph")
@@ -178,29 +176,6 @@ def drift_node(state: WeatherAgentState) -> WeatherAgentState:
         return {"drift_ok": False, "drift_error": str(exc)}
 
 
-def retraining_node(state: WeatherAgentState) -> WeatherAgentState:
-    """Retrain models when drift detection requests it."""
-    # logger.warning(
-    #     "[Node: retrain] Drift detected (%s); starting model training...",
-    #     state.get("drift_summary"),
-    # )
-    # try:
-    #     subprocess.run(
-    #         [
-    #             sys.executable,
-    #             str(REPO_ROOT / "src" / "model_training" / "train_models.py"),
-    #         ],
-    #         cwd=REPO_ROOT,
-    #         check=True,
-    #     )
-    #     return {"retraining_ok": True, "retraining_error": None}
-    # except Exception as exc:
-    #     logger.exception("[Node: retrain] Failed: %s", exc)
-    #     return {"retraining_ok": False, "retraining_error": str(exc)}
-    return {"retraining_ok": True, "retraining_error": None}
-    
-
-
 def route_after_forecast(state: WeatherAgentState) -> str:
     """Only run drift checks after a successful inference pass."""
     if state.get("forecast_ok"):
@@ -209,11 +184,37 @@ def route_after_forecast(state: WeatherAgentState) -> str:
     return END
 
 
+# --------------------------------------------------------------------------- #
+# Node 4: Model Retraining
+# --------------------------------------------------------------------------- #
+def retraining_node(state: WeatherAgentState) -> WeatherAgentState:
+    """Retrain models when drift detection requests it."""
+    logger.warning(
+        "[Node: retrain] Drift detected (%s); starting model training...",
+        state.get("drift_summary"),
+    )
+    try:
+        subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "src" / "model_training" / "train_models.py"),
+            ],
+            cwd=REPO_ROOT,
+            check=True,
+        )
+        logger.info("[Node: retrain] Model retraining completed successfully.")
+        return {"retraining_ok": True, "retraining_error": None}
+    except Exception as exc:
+        logger.exception("[Node: retrain] Failed: %s", exc)
+        return {"retraining_ok": False, "retraining_error": str(exc)}
+
+
 def route_after_drift(state: WeatherAgentState) -> str:
-    """Retrain only when drift checks completed and cooldown allows it."""
+    """Retrain only when drift checks completed and drift is detected."""
     summary = state.get("drift_summary") or {}
     if state.get("drift_ok") and summary.get("drift_detected"):
         return "retrain"
+    logger.info("[Guard] No retraining required (drift_detected=%s).", summary.get("drift_detected"))
     return END
 
 
@@ -225,8 +226,8 @@ def build_graph():
 
     workflow.add_node("ingest", ingestion_node)
     workflow.add_node("forecast", forecast_node)
-    # workflow.add_node("drift", drift_node)
-    # workflow.add_node("retrain", retraining_node)
+    workflow.add_node("drift", drift_node)
+    workflow.add_node("retrain", retraining_node)
 
     workflow.set_entry_point("ingest")
     workflow.add_conditional_edges(
@@ -237,23 +238,23 @@ def build_graph():
             END: END,
         },
     )
-    # workflow.add_conditional_edges(
-    #     "forecast",
-    #     route_after_forecast,
-    #     {
-    #         "drift": "drift",
-    #         END: END,
-    #     },
-    # )
-    # workflow.add_conditional_edges(
-    #     "drift",
-    #     route_after_drift,
-    #     {
-    #         "retrain": "retrain",
-    #         END: END,
-    #     },
-    # )
-    # workflow.add_edge("retrain", END)
+    workflow.add_conditional_edges(
+        "forecast",
+        route_after_forecast,
+        {
+            "drift": "drift",
+            END: END,
+        },
+    )
+    workflow.add_conditional_edges(
+        "drift",
+        route_after_drift,
+        {
+            "retrain": "retrain",
+            END: END,
+        },
+    )
+    workflow.add_edge("retrain", END)
 
     return workflow.compile()
 
@@ -269,7 +270,7 @@ def run_pipeline() -> WeatherAgentState:
     if (
         not final_state.get("ingestion_ok")
         or not final_state.get("forecast_ok")
-        # or (final_state.get("forecast_ok") and not final_state.get("drift_ok"))
+        or (final_state.get("forecast_ok") and not final_state.get("drift_ok"))
         or retraining_failed
     ):
         raise RuntimeError(

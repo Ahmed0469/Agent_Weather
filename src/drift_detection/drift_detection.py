@@ -45,18 +45,27 @@ DRIFT_LOG_PRECOMBINE_KEY = "ingest_time_ns"
 BASELINE_MODEL_NAME = "drift_baseline"
 BASELINE_FILENAME = "drift_baseline.pkl"
 LOCAL_MODEL_DIR = Path("models")
-WINDOW_HOURS = 168  # 7 days — correlated hourly rows need a longer window for stable PSI
+DRIFT_WINDOW_HOURS = 168      # 7 days — live window for feature-drift comparison
+FORECAST_HORIZON_HOURS = 24   # rain-label horizon: "rain in the next 24 hours"
 PSI_THRESHOLD = 0.2
 # KS p-value rule dropped: correlated hourly rows make KS p-values far too small
-MIN_DRIFTED_FEATURES = 3          # at least 3 features must drift to count
-CONSECUTIVE_RUNS_REQUIRED = 2     # drift must appear in 2 runs in a row to trigger retrain
+# Standardized mean-shift feature drift (PSI is informational only)
+SHIFT_THRESHOLD = 1.5
+MIN_DRIFTED_GROUPS = 2        # at least 2 feature groups must shift to count
+RETRAIN_COOLDOWN_HOURS = 24   # Minimum hours between drift-triggered retraining runs
+FEATURE_GROUPS = {
+    "temperature": ["temp_c", "temp_humidity_index", "humidity_pct"],
+    "air_quality": ["pm2_5", "pollution_dispersion_idx"],
+    "wind":        ["wind_speed_ms", "wind_dir_sin", "wind_dir_cos"],
+    "rain":        ["precip_mm", "rain_prob_pct"],
+    "uv":          ["uv_index"],
+}
 MODEL_ERROR_INCREASE_THRESHOLD = 0.2  # kept for circular_mae (wind direction)
 MODEL_RMSE_MULTIPLIER = 1.5       # recent_rmse > 1.5 × max(val_rmse, 0.05·std)
 MODEL_RMSE_FLOOR_FACTOR = 0.05    # 0.05 × std of actuals as a scale-aware floor
 MODEL_BRIER_INCREASE_THRESHOLD = 0.05
 MODEL_BRIER_FALLBACK_THRESHOLD = 0.1
 MIN_MODEL_EVALUATION_ROWS = 12
-DRIFT_STATE_FILE = REPO_ROOT / "drift_state.json"
 
 MONITORED_FEATURES = [
     "temp_c",
@@ -123,8 +132,10 @@ def _finite_values(values: pd.Series) -> np.ndarray:
 def _population_stability_index(reference: np.ndarray, current: np.ndarray, column: str | None = None) -> float:
     # Rain features have heavily zero-inflated distributions: quartiles collapse
     # to a single bin, making PSI blind to wet-vs-dry shifts. Use fixed edges.
-    if column in ("precip_mm", "rain_prob_pct"):
+    if column == "precip_mm":
         edges = np.array([-np.inf, 0.0, 0.1, 1.0, np.inf])
+    elif column == "rain_prob_pct":
+        edges = np.array([-np.inf, 0.0, 1.0, 10.0, 50.0, np.inf])
     elif reference.min() == reference.max():
         value = float(reference[0])
         margin = max(abs(value) * 1e-6, 1e-6)
@@ -146,11 +157,33 @@ def _population_stability_index(reference: np.ndarray, current: np.ndarray, colu
     return float(np.sum((current_pct - reference_pct) * np.log(current_pct / reference_pct)))
 
 
+def mean_shift(reference: np.ndarray, current: np.ndarray) -> float:
+    """Standardized mean shift: |live_mean - baseline_mean| / baseline_std."""
+    return abs(float(np.mean(current)) - float(np.mean(reference))) / (float(np.std(reference)) + 1e-9)
+
+
+def count_drifted_groups(results_df: pd.DataFrame) -> int:
+    """Count feature groups where ANY present feature has shift_drifted == True."""
+    drifted = 0
+    for _group_name, features in FEATURE_GROUPS.items():
+        group_rows = results_df[results_df["feature"].isin(features)]
+        present_drifted = group_rows[
+            group_rows["shift_drifted"].fillna(False).astype(bool)
+        ]
+        if not present_drifted.empty:
+            drifted += 1
+    return int(drifted)
+
+
 def compare_drift(
     baseline: dict[str, np.ndarray],
     current: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Return PSI and two-sample KS results for each comparable feature."""
+    """Return PSI, KS, and standardized mean-shift results for each comparable feature.
+
+    PSI and KS are informational only (dashboard).  The retrain decision uses
+    ``shift`` (standardized mean shift) grouped by ``FEATURE_GROUPS``.
+    """
     results = []
     for column, reference in baseline.items():
         if column not in current.columns:
@@ -165,8 +198,9 @@ def compare_drift(
 
         psi = _population_stability_index(reference_values, current_values, column=column)
         ks_statistic, ks_p_value = ks_2samp(reference_values, current_values)
-        # KS p-value rule dropped: correlated hourly rows make KS p-values far too small.
-        # Drift is PSI-based only.
+        shift = mean_shift(reference_values, current_values)
+        shift_drifted = shift > SHIFT_THRESHOLD
+        # Drift is PSI-based only for logging; mean-shift drives retraining.
         drifted = psi > PSI_THRESHOLD
         results.append(
             {
@@ -174,6 +208,8 @@ def compare_drift(
                 "psi": psi,
                 "ks_statistic": float(ks_statistic),
                 "ks_p_value": float(ks_p_value),
+                "shift": float(shift),
+                "shift_drifted": bool(shift_drifted),
                 "drifted": bool(drifted),
             }
         )
@@ -223,7 +259,7 @@ def _load_recent_features(project) -> tuple[pd.DataFrame, pd.DataFrame]:
     )
     # Keep an extra 24 hours to calculate mature rain-probability labels.
     now_pkt = pd.Timestamp.now(tz=KARACHI_TZ)
-    query_cutoff = now_pkt - pd.Timedelta(hours=WINDOW_HOURS * 2 + 6)
+    query_cutoff = now_pkt - pd.Timedelta(hours=DRIFT_WINDOW_HOURS + FORECAST_HORIZON_HOURS + 6)
 
     try:
         features = feature_group.filter(
@@ -247,10 +283,12 @@ def _load_recent_features(project) -> tuple[pd.DataFrame, pd.DataFrame]:
     )
     features = features.sort_values("timestamp", kind="stable")
 
-    cutoff = features["timestamp"].max() - pd.Timedelta(hours=WINDOW_HOURS)
+    cutoff = features["timestamp"].max() - pd.Timedelta(hours=DRIFT_WINDOW_HOURS)
     recent = features.loc[features["timestamp"] > cutoff]
     if recent.empty:
-        raise RuntimeError("No feature rows found in the most recent 24-hour window")
+        raise RuntimeError(
+            f"No feature rows found in the most recent {DRIFT_WINDOW_HOURS}-hour window"
+        )
 
     logger.info(
         "Using %d Hopsworks rows from %s through %s (PKT)",
@@ -311,9 +349,6 @@ def _load_recent_forecasts(
             end,
         )
     return forecasts
-
-RETRAIN_COOLDOWN_HOURS = 6  # Minimum hours between drift-triggered retraining runs
-
 
 def _in_retrain_cooldown(project) -> bool:
     """Return True if a drift-triggered retrain was already initiated within the cooldown window."""
@@ -383,7 +418,7 @@ def compare_model_performance(
             index=observations["timestamp"],
         ).resample("h").asfreq()
         rain_max = precipitation.rolling(
-            window=WINDOW_HOURS, min_periods=WINDOW_HOURS
+            window=FORECAST_HORIZON_HOURS, min_periods=FORECAST_HORIZON_HOURS
         ).max()
         rain_labels = rain_max.gt(0).where(rain_max.notna()).astype(float)
         observations["target_rain_binary"] = rain_labels.reindex(
@@ -515,6 +550,7 @@ def _persist_drift_log(
     model_results: pd.DataFrame,
     in_cooldown: bool = False,
     trigger_retrain: bool = False,
+    drifted_groups: int = 0,
 ) -> None:
     run_time = pd.Timestamp.now(tz=KARACHI_TZ)
     run_id = int(run_time.timestamp() * 1_000_000_000)  # nanoseconds, unique per run
@@ -527,16 +563,68 @@ def _persist_drift_log(
         return "retrain" if trigger_retrain else "monitor"
 
     results = []
+    # feature_shift rows: score = standardized mean shift, drives retrain decision.
     for row in feature_results.itertuples(index=False):
-        score, threshold, drifted = row.psi, PSI_THRESHOLD, row.psi > PSI_THRESHOLD
+        score = float(getattr(row, "shift", 0.0))
+        drifted = bool(getattr(row, "shift_drifted", False))
+        results.append(
+            {
+                "metric": row.feature,
+                "drift_type": "feature_shift",
+                "score": score,
+                "threshold": float(SHIFT_THRESHOLD),
+                "action_taken": "monitor",  # informational; group-level decision below
+                "drifted": drifted,
+            }
+        )
+    # feature_psi rows: informational only, never "retrain".
+    for row in feature_results.itertuples(index=False):
+        score = float(row.psi)
+        drifted = bool(row.drifted)
         results.append(
             {
                 "metric": row.feature,
                 "drift_type": "feature_psi",
-                "score": float(score),
-                "threshold": float(threshold),
-                "action_taken": _resolve_action(drifted),
-                "drifted": bool(drifted),
+                "score": score,
+                "threshold": float(PSI_THRESHOLD),
+                "action_taken": "monitor",
+                "drifted": drifted,
+            }
+        )
+    # feature_ks rows: informational only.
+    for row in feature_results.itertuples(index=False):
+        score = float(row.ks_statistic)
+        results.append(
+            {
+                "metric": row.feature,
+                "drift_type": "feature_ks",
+                "score": score,
+                "threshold": float(PSI_THRESHOLD),
+                "action_taken": "monitor",
+                "drifted": False,
+            }
+        )
+    # Group-level rows: one per feature group, action_taken drives retrain.
+    feature_drifted_count = int(drifted_groups)
+    for _group_name, features in FEATURE_GROUPS.items():
+        group_rows = feature_results[
+            feature_results["feature"].isin(features)
+        ]
+        group_drifted = bool(
+            group_rows["shift_drifted"].fillna(False).astype(bool).any()
+            if not group_rows.empty
+            else False
+        )
+        results.append(
+            {
+                "metric": _group_name,
+                "drift_type": "feature_group_shift",
+                "score": float(1.0 if group_drifted else 0.0),
+                "threshold": float(MIN_DRIFTED_GROUPS),
+                "action_taken": _resolve_action(
+                    group_drifted and trigger_retrain
+                ),
+                "drifted": group_drifted,
             }
         )
     for row in model_results.itertuples(index=False):
@@ -554,7 +642,7 @@ def _persist_drift_log(
     entry = {
         "time": run_time,
         "run_id": run_id,
-        "feature_drift_count": int(feature_results["drifted"].sum()) if not feature_results.empty else 0,
+        "feature_drift_count": feature_drifted_count,
         "model_drift_count": int(model_results["drifted"].sum()) if not model_results.empty else 0,
         "trigger_retrain": str(bool(trigger_retrain)),
         "in_cooldown": str(bool(in_cooldown)),
@@ -564,11 +652,12 @@ def _persist_drift_log(
     schema = {
         "time": "timestamp",
         "run_id": "bigint",
-        "feature_drift_count": "int",
-        "model_drift_count": "int",
+        "feature_drift_count": "bigint",
+        "model_drift_count": "bigint",
         "trigger_retrain": "string",
         "in_cooldown": "string",
         "results": "string",
+        DRIFT_LOG_PRECOMBINE_KEY:'bigint'
     }
     log_group = get_or_create_hudi_feature_group(
         project.get_feature_store(),
@@ -597,12 +686,13 @@ def _persist_drift_log(
         logger.warning("Drift log upsert failed after retries; results not persisted to Hopsworks.")
 
 
-def _load_previous_drift_state(project) -> dict:
-    """Return the previous run's drift state from the Hopsworks drift log.
+def _persistence_met(project, drifted_groups: int) -> bool:
+    """Return True if the group-drift condition held in the current run and in both
+    the ~24h-ago and ~48h-ago drift-log runs (tolerance +/- 2h).
 
-    Queries drift_log for the most recent run and counts feature_psi entries
-    where score exceeded threshold, so the consecutive-runs rule works across
-    restarts without a local state file.
+    Reads drift_log once, finds the run whose time is closest to each lag target,
+    and recomputes the group condition from logged feature_group_shift rows.
+    Cold start / missing history / outage => not met (logged as INFO, no crash).
     """
     try:
         log_group = project.get_feature_store().get_feature_group(
@@ -610,30 +700,69 @@ def _load_previous_drift_state(project) -> dict:
             version=DRIFT_LOG_GROUP_VERSION,
         )
     except Exception:
-        return {"previous_feature_drift_count": 0}
+        logger.info("Persistence not met: drift_log feature group does not exist yet")
+        return False
     try:
         logs = log_group.read(dataframe_type="pandas")
     except Exception as exc:
-        logger.warning("Could not read drift log for previous state: %s", exc)
-        return {"previous_feature_drift_count": 0}
+        logger.warning("Could not read drift log for persistence check: %s", exc)
+        return False
     if logs is None or logs.empty or "time" not in logs.columns or "results" not in logs.columns:
-        return {"previous_feature_drift_count": 0}
+        logger.info("Persistence not met: drift_log is empty or missing required columns")
+        return False
+
     logs = logs.copy()
     logs["time"] = _hopsworks_karachi_timestamps(logs["time"])
-    latest_time = logs["time"].max()
-    latest_run = logs[logs["time"] == latest_time]
-    if latest_run.empty:
-        return {"previous_feature_drift_count": 0}
-    try:
-        entries = json.loads(latest_run.iloc[0]["results"])
-    except (json.JSONDecodeError, TypeError, IndexError):
-        return {"previous_feature_drift_count": 0}
-    feature_drifts = [
-        e
-        for e in entries
-        if e.get("drift_type") == "feature_psi" and e.get("score", 0) > e.get("threshold", 0)
-    ]
-    return {"previous_feature_drift_count": int(len(feature_drifts))}
+
+    now = pd.Timestamp.now(tz=KARACHI_TZ)
+    current_ok = drifted_groups >= MIN_DRIFTED_GROUPS
+
+    def _group_condition_met(at_time: pd.Timestamp) -> bool:
+        tolerance = pd.Timedelta(hours=2)
+        window_start = at_time - tolerance
+        window_end = at_time + tolerance
+        candidates = logs[(logs["time"] >= window_start) & (logs["time"] <= window_end)]
+        if candidates.empty:
+            logger.info(
+                "Persistence not met: no drift_log run within +/-2h of %s PKT", at_time
+            )
+            return False
+        # Pick the run closest to the target time.
+        nearest = candidates.iloc[(candidates["time"] - at_time).abs().argsort()[:1]]
+        try:
+            entries = json.loads(nearest.iloc[0]["results"])
+        except (json.JSONDecodeError, TypeError, IndexError):
+            logger.info(
+                "Persistence not met: could not parse results for run near %s PKT", at_time
+            )
+            return False
+        group_drifts = [
+            e
+            for e in entries
+            if e.get("drift_type") == "feature_group_shift" and e.get("drifted", False)
+        ]
+        return int(len(group_drifts)) >= MIN_DRIFTED_GROUPS
+
+    lag_24h = now - pd.Timedelta(hours=24)
+    lag_48h = now - pd.Timedelta(hours=48)
+    met_24h = _group_condition_met(lag_24h)
+    met_48h = _group_condition_met(lag_48h)
+
+    if current_ok and met_24h and met_48h:
+        logger.info(
+            "Persistence met: current run has %d drifted groups; ~24h and ~48h runs also met condition",
+            drifted_groups,
+        )
+        return True
+    reasons = []
+    if not current_ok:
+        reasons.append(f"current run has {drifted_groups} drifted groups (need {MIN_DRIFTED_GROUPS})")
+    if not met_24h:
+        reasons.append("~24h-ago run did not meet condition")
+    if not met_48h:
+        reasons.append("~48h-ago run did not meet condition")
+    logger.info("Persistence not met: %s", "; ".join(reasons))
+    return False
 
 
 def _save_drift_state(feature_drift_count: int) -> None:
@@ -662,16 +791,19 @@ def main() -> dict[str, bool | int]:
     observations, recent = _load_recent_features(project)
     results = compare_drift(baseline, recent.drop(columns="timestamp"))
     logger.info(
-        "Drift thresholds: PSI > %.2f (KS p-value rule dropped)",
+        "Drift thresholds: PSI > %.2f (informational); mean-shift > %.2f drives retrain decision",
         PSI_THRESHOLD,
+        SHIFT_THRESHOLD,
     )
     for row in results.itertuples(index=False):
         logger.log(
-            logging.WARNING if row.drifted else logging.INFO,
-            "%s drift %s: PSI=%.4f, KS statistic=%.4f, p-value=%.4g",
-            "DETECTED" if row.drifted else "not detected",
+            logging.WARNING if row.shift_drifted else logging.INFO,
+            "%s drift %s: PSI=%.4f, shift=%.4f (threshold %.2f), KS statistic=%.4f, p-value=%.4g",
+            "DETECTED" if row.shift_drifted else "not detected",
             row.feature,
             row.psi,
+            row.shift,
+            SHIFT_THRESHOLD,
             row.ks_statistic,
             row.ks_p_value,
         )
@@ -708,32 +840,37 @@ def main() -> dict[str, bool | int]:
                 row.rows,
             )
 
-    feature_drift_count = int(results["drifted"].sum())
+    drifted_groups = count_drifted_groups(results)
     model_drift_count = int(model_results["drifted"].sum()) if not model_results.empty else 0
 
-    previous_state = _load_previous_drift_state(project)
-    previous_feature_drift_count = int(previous_state.get("previous_feature_drift_count", 0))
-
-    # Feature drift requires >= MIN_DRIFTED_FEATURES in 2 consecutive runs;
-    # hourly correlation makes single-run PSI spikes unreliable.
+    # Feature drift requires >= MIN_DRIFTED_GROUPS in current run AND persistence
+    # (same condition met ~24h ago and ~48h ago).  PSI alone never triggers retrain.
+    persistence_met = _persistence_met(project, drifted_groups)
     feature_drift_triggered = (
-        feature_drift_count >= MIN_DRIFTED_FEATURES
-        and previous_feature_drift_count >= MIN_DRIFTED_FEATURES
+        drifted_groups >= MIN_DRIFTED_GROUPS and persistence_met
     )
     raw_drift_detected = feature_drift_triggered or model_drift_count > 0
 
     in_cooldown = _in_retrain_cooldown(project) if raw_drift_detected else False
     trigger_retrain = raw_drift_detected and not in_cooldown
 
-    _persist_drift_log(project, results, model_results, in_cooldown=in_cooldown, trigger_retrain=trigger_retrain)
-    _save_drift_state(feature_drift_count)
+    _persist_drift_log(
+        project,
+        results,
+        model_results,
+        in_cooldown=in_cooldown,
+        trigger_retrain=trigger_retrain,
+        drifted_groups=drifted_groups,
+    )
+    _save_drift_state(drifted_groups)
 
     summary: dict[str, bool | int] = {
         "drift_detected": trigger_retrain,
         "raw_drift_detected": raw_drift_detected,
         "in_cooldown": in_cooldown,
-        "feature_drift_count": feature_drift_count,
+        "feature_drift_count": drifted_groups,
         "model_drift_count": model_drift_count,
+        "persistence_met": persistence_met,
     }
     logger.info("Drift summary: %s", summary)
 

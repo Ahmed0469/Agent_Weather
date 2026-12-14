@@ -1,4 +1,4 @@
-name: Run History Backfill Pipeline
+name: Run Daily Training Pipeline
 
 on:
   workflow_dispatch:  # Allow manual runs
@@ -7,7 +7,7 @@ env:
   PYTHON_VERSION: '3.12'
 
 jobs:
-  run-history-pipeline:
+  run-daily-training-pipeline:
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -26,7 +26,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run history backfill pipeline
+      - name: Run daily training pipeline
         env:
           WEATHER_LAT: ${{ secrets.WEATHER_LAT }}
           WEATHER_LON: ${{ secrets.WEATHER_LON }}
@@ -35,4 +35,4 @@ jobs:
           HOPSWORKS_PROJECT: ${{ secrets.HOPSWORKS_PROJECT }}
           HOPSWORKS_HOST: ${{ secrets.HOPSWORKS_HOST }}
         run: |
-          python src/agent/langgraph_history_agent.py
+          python src\model_training\train_models.py

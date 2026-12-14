@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
 from hopsworks_common import project
-
+from zoneinfo import ZoneInfo
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src"
@@ -103,14 +103,28 @@ def fetch_best_model_bundle(metric: str, project : project.Project):
     )
     return bundle["model"], bundle.get("scaler")
 
+def _get_required_lookback(bundles: dict[str, tuple[object, dict | None]]) -> int:
+    """Return the maximum lookback window required across all loaded models."""
+    max_lookback = 1
+    for model_obj, _ in bundles.values():
+        input_shape = getattr(model_obj, "input_shape", None)
+        if isinstance(input_shape, tuple) and len(input_shape) == 3 and input_shape[1]:
+            max_lookback = max(max_lookback, int(input_shape[1]))
+    return max_lookback
 
-def fetch_latest_features(project) -> pd.DataFrame:
+def fetch_latest_features(project, lookback_hours: int = 24) -> pd.DataFrame:
     """Read the feature group sorted chronologically."""
     feature_store = project.get_feature_store()
     feature_group = feature_store.get_feature_group(
         name=FEATURE_GROUP_NAME, version=FEATURE_GROUP_VERSION
     )
-    features = feature_group.read(dataframe_type="pandas")
+    # Add a 6-hour buffer in case of minor ingestion delays
+    cutoff = pd.Timestamp.now(tz=ZoneInfo("Asia/Karachi")) - pd.Timedelta(
+        hours=lookback_hours + 6
+    )
+    features = feature_group.filter(feature_group.timestamp >= cutoff).read(
+        dataframe_type="pandas"
+    )
     if features is None or features.empty:
         raise RuntimeError(
             f"Hopsworks feature group {FEATURE_GROUP_NAME!r} is empty"
@@ -125,13 +139,24 @@ def fetch_latest_features(project) -> pd.DataFrame:
         features["timestamp"]
     )
     features = features.sort_values("timestamp", kind="stable").reset_index(drop=True)
+    
+    # Slice strictly to the required lookback window
+    recent_features = features.iloc[-lookback_hours:].reset_index(drop=True)
+    if len(recent_features) < lookback_hours:
+        logger.warning(
+            "Requested %d lookback rows, but only %d rows were available in window.",
+            lookback_hours,
+            len(recent_features),
+        )
+
     logger.info(
-        "Fetched %d rows from Hopsworks feature group '%s'; latest at %s",
-        len(features),
+        "Fetched %d recent rows from '%s' (%s to %s)",
+        len(recent_features),
         FEATURE_GROUP_NAME,
-        features["timestamp"].iloc[-1],
+        recent_features["timestamp"].iloc[0],
+        recent_features["timestamp"].iloc[-1],
     )
-    return features
+    return recent_features
 
 
 
@@ -285,14 +310,24 @@ def write_forecast_ledger(
 
 def run_inference() -> tuple[dict[str, float], pd.Timestamp]:
     project = _hopsworks_project()
-    features_df = fetch_latest_features(project)
+
+    # 1. Fetch best models first to detect whether any LSTM requires a multi-hour window
+    bundles = {
+        metric: fetch_best_model_bundle(metric, project)
+        for metric in MODEL_NAMES
+    }
+    required_lookback = _get_required_lookback(bundles)
+    logger.info("Required feature lookback window: %d hour(s)", required_lookback)
+
+    # 2. Fetch only the exact number of recent hours required
+    features_df = fetch_latest_features(project, lookback_hours=required_lookback)
     data_time = pd.Timestamp(features_df["timestamp"].iloc[-1])
     forecast_time = data_time + pd.Timedelta(hours=FORECAST_HORIZON_HOURS)
     logger.info("Latest data time %s; forecasting for %s", data_time, forecast_time)
 
+    # 3. Predict every metric (LSTM uses all `lookback` rows; tabular models use `.iloc[-1]`)
     predictions = {}
-    for metric in MODEL_NAMES:
-        model_obj, scaler = fetch_best_model_bundle(metric, project)
+    for metric, (model_obj, scaler) in bundles.items():
         predictions[metric] = predict_metric(metric, model_obj, scaler, features_df)
         logger.info("[%s] -> %.4f", metric, predictions[metric])
 
