@@ -22,6 +22,7 @@ import os
 import json
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from typing import Optional, Dict, Any
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
@@ -175,6 +176,7 @@ def get_or_create_hudi_feature_group(
         description=description,
         online_enabled=False,
         time_travel_format="HUDI",
+        statistics_config=False,
     )
     actual_schema = {
         column.name: (column.type or "").lower()
@@ -1053,6 +1055,68 @@ def build_features(raw: Dict[str, Any]) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
+# Hopsworks insert helper – wait for completion, retry once, fall back on failure
+# ---------------------------------------------------------------------------
+def _insert_batch_with_retry(
+    feature_group,
+    batch_df: pd.DataFrame,
+    *,
+    max_retries: int = 1,
+    timeout_seconds: int = 300,
+) -> bool:
+    """Insert one batch into Hopsworks, waiting for the job to finish.
+
+    Retries ``max_retries`` times on any failure (including a timeout).
+    Returns ``True`` on success, ``False`` when all attempts are exhausted so the
+    caller can fall back to the locally saved CSV.
+    """
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(
+                    feature_group.insert,
+                    batch_df,
+                    operation="upsert",
+                    wait=True,
+                )
+                future.result(timeout=timeout_seconds)
+            logger.info(
+                "Hopsworks insert completed (attempt %d).", attempt
+            )
+            return True
+        except FuturesTimeoutError:
+            logger.warning(
+                "Hopsworks insert attempt %d/%d timed out after %ds",
+                attempt,
+                max_retries + 1,
+                timeout_seconds,
+            )
+            if attempt <= max_retries:
+                continue
+            logger.error(
+                "Hopsworks insert timed out after %d attempts; falling back to local CSV only.",
+                max_retries + 1,
+            )
+            return False
+        except Exception as exc:  # noqa: BLE001 – any failure triggers retry/fallback
+            logger.warning(
+                "Hopsworks insert attempt %d/%d failed: %s",
+                attempt,
+                max_retries + 1,
+                exc,
+            )
+            if attempt <= max_retries:
+                continue
+            logger.error(
+                "Hopsworks insert failed after %d attempts; falling back to local CSV only.",
+                max_retries + 1,
+            )
+            return False
+
+
+# ---------------------------------------------------------------------------
 # Hopsworks Feature Store integration
 # ---------------------------------------------------------------------------
 def save_to_hopsworks(
@@ -1157,7 +1221,15 @@ def save_to_hopsworks(
             end_idx = min(start_idx + batch_size, total_rows)
             batch_df = prepared_features.iloc[start_idx:end_idx].copy()
 
-            fg.insert(batch_df)
+            ok = _insert_batch_with_retry(fg, batch_df)
+            if not ok:
+                logger.warning(
+                    "Batch %d/%d could not be written to Hopsworks after retries; "
+                    "continuing with local CSV fallback.",
+                    i + 1,
+                    num_batches,
+                )
+                return False
             logger.info(
                 f"  Batch {i + 1}/{num_batches}: inserted {len(batch_df)} rows "
                 f"({start_idx + 1}-{end_idx})"
@@ -1171,7 +1243,7 @@ def save_to_hopsworks(
 
     except Exception:
         logger.exception("Hopsworks save failed")
-        raise
+        return False
 
 
 def _clean_secret(val: Optional[str]) -> Optional[str]:
@@ -1367,8 +1439,13 @@ def run_ingestion():
     features_df.to_csv(features_path, index=False)
     logger.info(f"Features saved to {features_path}")
 
-    # Save to Hopsworks Feature Store
-    save_to_hopsworks(features_df)
+    # Save to Hopsworks Feature Store — best effort; local CSV is already written.
+    hopsworks_ok = save_to_hopsworks(features_df)
+    if not hopsworks_ok:
+        logger.warning(
+            "Hopsworks save unavailable after retries; features are still saved "
+            "locally to %s and can be backfilled later.", features_path
+        )
 
     pd.set_option("display.max_columns", None)
     pd.set_option("display.width", 200)

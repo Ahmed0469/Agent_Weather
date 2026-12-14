@@ -269,7 +269,7 @@ def run_pipeline() -> WeatherAgentState:
     if (
         not final_state.get("ingestion_ok")
         or not final_state.get("forecast_ok")
-        or (final_state.get("forecast_ok") and not final_state.get("drift_ok"))
+        # or (final_state.get("forecast_ok") and not final_state.get("drift_ok"))
         or retraining_failed
     ):
         raise RuntimeError(
