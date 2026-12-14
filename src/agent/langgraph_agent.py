@@ -22,7 +22,7 @@ for p in (str(SRC_ROOT), str(REPO_ROOT)):
 load_dotenv()
 
 from inference_pipeline.inference import run_inference
-from model_training.drift_detection import main as run_drift_detection
+from drift_detection.drift_detection import main as run_drift_detection
 
 # Update module path if your ingestion file has a different filename
 from feature_pipeline.feature_pipeline import KARACHI_TZ, run_ingestion

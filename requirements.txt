@@ -8,3 +8,4 @@ tensorflow>=2.13
 statsmodels>=0.14
 xgboost
 langgraph
+torch

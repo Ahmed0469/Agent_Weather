@@ -33,6 +33,7 @@ from feature_pipeline.feature_pipeline import (
     get_or_create_hudi_feature_group,
     hopsworks_timestamps_to_karachi_naive,
     prepare_hudi_upsert,
+    _insert_batch_with_retry,
 )
 
 logger = logging.getLogger("inference")
@@ -269,12 +270,17 @@ def write_forecast_ledger(
         ["time"],
         precombine_key=FORECAST_LEDGER_PRECOMBINE_KEY,
     )
-    feature_group.insert(prepared, operation="upsert", wait=True)
-    logger.info(
-        "Wrote forecast ledger row for %s: %s",
-        forecast_time,
-        {metric: round(value, 4) for metric, value in predictions.items()},
-    )
+    ok = _insert_batch_with_retry(feature_group, prepared)
+    if ok:
+        logger.info(
+            "Wrote forecast ledger row for %s: %s",
+            forecast_time,
+            {metric: round(value, 4) for metric, value in predictions.items()},
+        )
+    else:
+        logger.warning(
+            "Forecast ledger upsert failed after retries; row not persisted to Hopsworks."
+        )
 
 
 def run_inference() -> tuple[dict[str, float], pd.Timestamp]:

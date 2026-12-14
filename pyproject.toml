@@ -17,6 +17,7 @@ dependencies = [
     "scikit-learn==1.9.1",
     "statsmodels>=0.14",
     "tensorflow>=2.13",
+    "torch>=2.15.0",
     "xgboost>=3.4.1",
 ]
 

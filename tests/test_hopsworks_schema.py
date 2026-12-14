@@ -172,7 +172,7 @@ class WeatherFeatureSchemaTests(unittest.TestCase):
         self.assertEqual(str(written[FORECAST_LEDGER_PRECOMBINE_KEY].dtype), "int64")
 
     def test_drift_log_upsert_uses_integer_precombine_key(self):
-        from model_training.drift_detection import (
+        from drift_detection.drift_detection import (
             DRIFT_LOG_PRECOMBINE_KEY,
             _persist_drift_log,
         )

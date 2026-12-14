@@ -48,7 +48,7 @@ from model_training.metrics.precipitation import PrecipitationMMModel, RainProba
 from model_training.metrics.temperature import TemperatureModel
 from model_training.metrics.uv_index import UVIndexModel
 from model_training.metrics.wind import WindDirectionModel, WindSpeedModel
-from model_training.drift_detection import register_drift_baseline
+from drift_detection.drift_detection import register_drift_baseline
 from feature_pipeline.feature_pipeline import (
     WEATHER_FEATURE_GROUP_NAME,
     WEATHER_FEATURE_GROUP_VERSION,
