@@ -30,7 +30,9 @@ from model_training.metrics.wind import decode_wind_direction
 from feature_pipeline.feature_pipeline import (
     WEATHER_FEATURE_GROUP_NAME,
     WEATHER_FEATURE_GROUP_VERSION,
+    get_or_create_hudi_feature_group,
     hopsworks_timestamps_to_karachi_naive,
+    prepare_hudi_upsert,
 )
 
 logger = logging.getLogger("inference")
@@ -43,6 +45,7 @@ FEATURE_GROUP_NAME = WEATHER_FEATURE_GROUP_NAME
 FEATURE_GROUP_VERSION = WEATHER_FEATURE_GROUP_VERSION
 FORECAST_LEDGER_NAME = "forecast_ledger"
 FORECAST_LEDGER_VERSION = 1
+FORECAST_LEDGER_PRECOMBINE_KEY = "ingest_time_ns"
 
 MODEL_NAMES = {
     "temperature": "temperature_model",
@@ -235,20 +238,20 @@ def predict_metric(
 
 def ensure_forecast_ledger(project):
     """Get or create the forecast feature group with a timestamp key."""
-    from hsfs import feature
-
-    features = [
-        feature.Feature(name="time", type="timestamp"),
-        *(feature.Feature(name=metric, type="double") for metric in MODEL_NAMES),
-    ]
-    return project.get_feature_store().get_or_create_feature_group(
+    schema = {
+        "time": "timestamp",
+        **{metric: "double" for metric in MODEL_NAMES},
+        FORECAST_LEDGER_PRECOMBINE_KEY: "bigint",
+    }
+    return get_or_create_hudi_feature_group(
+        project.get_feature_store(),
         name=FORECAST_LEDGER_NAME,
         version=FORECAST_LEDGER_VERSION,
+        schema=schema,
         primary_key=["time"],
-        features=features,
+        precombine_key=FORECAST_LEDGER_PRECOMBINE_KEY,
+        event_time="time",
         description="24-hour-ahead predictions for all weather metrics",
-        online_enabled=False,
-        time_travel_format="HUDI",
     )
 
 
@@ -261,9 +264,12 @@ def write_forecast_ledger(
         raise ValueError(f"Forecast ledger row is missing metrics: {sorted(missing)}")
 
     row = {"time": forecast_time, **predictions}
-    feature_group.insert(
-        pd.DataFrame([row]), operation="upsert", wait=True
+    prepared = prepare_hudi_upsert(
+        pd.DataFrame([row]),
+        ["time"],
+        precombine_key=FORECAST_LEDGER_PRECOMBINE_KEY,
     )
+    feature_group.insert(prepared, operation="upsert", wait=True)
     logger.info(
         "Wrote forecast ledger row for %s: %s",
         forecast_time,

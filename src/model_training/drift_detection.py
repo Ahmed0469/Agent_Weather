@@ -26,7 +26,9 @@ from model_training.registry import _hopsworks_project
 from feature_pipeline.feature_pipeline import (
     WEATHER_FEATURE_GROUP_NAME,
     WEATHER_FEATURE_GROUP_VERSION,
+    get_or_create_hudi_feature_group,
     hopsworks_timestamps_to_karachi_naive,
+    prepare_hudi_upsert,
 )
 
 logger = logging.getLogger("drift_detection")
@@ -37,6 +39,7 @@ FORECAST_GROUP_NAME = "forecast_ledger"
 FORECAST_GROUP_VERSION = 1
 DRIFT_LOG_GROUP_NAME = "drift_log"
 DRIFT_LOG_GROUP_VERSION = 1
+DRIFT_LOG_PRECOMBINE_KEY = "ingest_time_ns"
 BASELINE_MODEL_NAME = "drift_baseline"
 BASELINE_FILENAME = "drift_baseline.pkl"
 LOCAL_MODEL_DIR = Path("models")
@@ -78,6 +81,10 @@ def _karachi_timestamps(values: pd.Series) -> pd.Series:
     if timestamps.dt.tz is None:
         return timestamps.dt.tz_localize(KARACHI_TZ)
     return timestamps.dt.tz_convert(KARACHI_TZ)
+
+
+def _hopsworks_karachi_timestamps(values: pd.Series) -> pd.Series:
+    return hopsworks_timestamps_to_karachi_naive(values).dt.tz_localize(KARACHI_TZ)
 
 
 def build_drift_baseline(features: pd.DataFrame) -> dict[str, np.ndarray]:
@@ -272,7 +279,7 @@ def _load_recent_forecasts(
         raise ValueError(f"Hopsworks forecast group {FORECAST_GROUP_NAME!r} has no 'time' column")
 
     forecasts = forecasts.copy()
-    forecasts["time"] = _karachi_timestamps(forecasts["time"])
+    forecasts["time"] = _hopsworks_karachi_timestamps(forecasts["time"])
     forecasts = forecasts.loc[
         forecasts["time"].between(start, end, inclusive="both")
     ].sort_values("time", kind="stable")
@@ -315,7 +322,7 @@ def _in_retrain_cooldown(project) -> bool:
         return False
 
     logs = logs.copy()
-    logs["time"] = _karachi_timestamps(logs["time"])
+    logs["time"] = _hopsworks_karachi_timestamps(logs["time"])
     recent_retrains = logs.loc[
         (logs["time"] >= cutoff) & (logs["action_taken"] == "retrain")
     ]
@@ -343,7 +350,7 @@ def compare_model_performance(
 
     forecasts = forecasts.copy()
     observations = observations.copy().sort_values("timestamp", kind="stable")
-    forecasts["time"] = _karachi_timestamps(forecasts["time"])
+    forecasts["time"] = _hopsworks_karachi_timestamps(forecasts["time"])
     observations["timestamp"] = _karachi_timestamps(observations["timestamp"])
 
     if "precip_mm" in observations.columns:
@@ -482,14 +489,12 @@ def _persist_drift_log(
     model_results: pd.DataFrame,
     in_cooldown: bool = False,
 ) -> None:
-    from hsfs import feature
-
     def _resolve_action(is_drifted: bool) -> str:
         if not is_drifted:
             return "monitor"
         return "cooldown_skip" if in_cooldown else "retrain"
 
-    run_time = pd.Timestamp.now(tz=KARACHI_TZ).tz_localize(None)
+    run_time = pd.Timestamp.now(tz=KARACHI_TZ)
     entries = []
     for row in feature_results.itertuples(index=False):
         for drift_type, score, threshold, drifted in (
@@ -519,23 +524,31 @@ def _persist_drift_log(
         )
 
 
-    log_group = project.get_feature_store().get_or_create_feature_group(
+    schema = {
+        "time": "timestamp",
+        "metric": "string",
+        "drift_type": "string",
+        "score": "double",
+        "threshold": "double",
+        "action_taken": "string",
+        DRIFT_LOG_PRECOMBINE_KEY: "bigint",
+    }
+    log_group = get_or_create_hudi_feature_group(
+        project.get_feature_store(),
         name=DRIFT_LOG_GROUP_NAME,
         version=DRIFT_LOG_GROUP_VERSION,
+        schema=schema,
         primary_key=["time", "metric", "drift_type"],
-        features=[
-            feature.Feature(name="time", type="timestamp"),
-            feature.Feature(name="metric", type="string"),
-            feature.Feature(name="drift_type", type="string"),
-            feature.Feature(name="score", type="double"),
-            feature.Feature(name="threshold", type="double"),
-            feature.Feature(name="action_taken", type="string"),
-        ],
+        precombine_key=DRIFT_LOG_PRECOMBINE_KEY,
+        event_time="time",
         description="Feature and model performance drift results",
-        online_enabled=False,
-        time_travel_format="HUDI",
     )
-    log_group.insert(pd.DataFrame(entries), operation="upsert", wait=True)
+    prepared_entries = prepare_hudi_upsert(
+        pd.DataFrame(entries),
+        ["time"],
+        precombine_key=DRIFT_LOG_PRECOMBINE_KEY,
+    )
+    log_group.insert(prepared_entries, operation="upsert", wait=True)
     logger.info("Persisted %d drift results to Hopsworks '%s'", len(entries), DRIFT_LOG_GROUP_NAME)
 
 

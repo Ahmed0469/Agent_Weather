@@ -100,6 +100,105 @@ WEATHER_INPUT_COLUMNS = [
 ]
 
 
+def prepare_hudi_upsert(
+    rows: pd.DataFrame,
+    timestamp_columns: list[str],
+    precombine_key: str = WEATHER_HUDI_PRECOMBINE_KEY,
+) -> pd.DataFrame:
+    """Normalize event times to Karachi and add a bigint Hudi ordering key."""
+    if rows.empty:
+        raise ValueError("Cannot write an empty Hudi upsert.")
+    if precombine_key in rows.columns:
+        raise ValueError(f"Input rows must not provide {precombine_key!r}.")
+
+    prepared = rows.copy()
+    for column in timestamp_columns:
+        if column not in prepared.columns:
+            raise ValueError(f"Missing Hopsworks timestamp column {column!r}.")
+        if pd.api.types.is_numeric_dtype(prepared[column].dtype):
+            raise ValueError(
+                f"Hopsworks timestamp {column!r} must be a datetime, not an epoch."
+            )
+        timestamps = pd.to_datetime(prepared[column], errors="raise")
+        if not pd.api.types.is_datetime64_any_dtype(timestamps.dtype):
+            raise ValueError(
+                f"Hopsworks timestamps in {column!r} must share one timezone."
+            )
+        if timestamps.isna().any():
+            raise ValueError(f"Hopsworks timestamp {column!r} cannot be null.")
+        if isinstance(timestamps.dtype, pd.DatetimeTZDtype):
+            timestamps = timestamps.dt.tz_convert(KARACHI_TZ)
+        else:
+            timestamps = timestamps.dt.tz_localize(KARACHI_TZ)
+        prepared[column] = timestamps.astype(
+            pd.DatetimeTZDtype(unit="ms", tz=KARACHI_TZ)
+        )
+
+    precombine_start = time.time_ns()
+    prepared[precombine_key] = np.arange(
+        precombine_start, precombine_start + len(prepared), dtype="int64"
+    )
+    return prepared
+
+
+def get_or_create_hudi_feature_group(
+    feature_store,
+    *,
+    name: str,
+    version: int,
+    schema: dict[str, str],
+    primary_key: list[str],
+    precombine_key: str,
+    event_time: str,
+    description: str,
+):
+    """Create or verify a Hudi group with an explicit integer precombine key."""
+    if precombine_key not in schema or schema[precombine_key] != "bigint":
+        raise ValueError("The Hudi precombine key must be declared as bigint.")
+    if event_time not in schema or schema[event_time] != "timestamp":
+        raise ValueError("The Hudi event-time column must be declared as timestamp.")
+    if not set(primary_key).issubset(schema):
+        raise ValueError("Every Hopsworks primary key must be in the declared schema.")
+
+    from hsfs import feature
+
+    feature_group = feature_store.get_or_create_feature_group(
+        name=name,
+        version=version,
+        features=[
+            feature.Feature(name=column, type=feature_type)
+            for column, feature_type in schema.items()
+        ],
+        primary_key=primary_key,
+        hudi_precombine_key=precombine_key,
+        event_time=event_time,
+        description=description,
+        online_enabled=False,
+        time_travel_format="HUDI",
+    )
+    actual_schema = {
+        column.name: (column.type or "").lower()
+        for column in feature_group.schema
+    }
+    expected_schema = {
+        column: feature_type.lower()
+        for column, feature_type in schema.items()
+    }
+    if actual_schema != expected_schema:
+        raise ValueError(
+            f"Hopsworks feature group {name!r} v{version} has schema "
+            f"{actual_schema}, expected {expected_schema}. Recreate the group "
+            "with the expected schema before retrying."
+        )
+    if feature_group.hudi_precombine_key != precombine_key:
+        raise ValueError(
+            f"Hopsworks feature group {name!r} v{version} uses precombine key "
+            f"{feature_group.hudi_precombine_key!r}; expected {precombine_key!r}. "
+            "Recreate the group before retrying."
+        )
+    return feature_group
+
+
 def prepare_weather_features(features_df: pd.DataFrame) -> pd.DataFrame:
     """Validate features and attach Karachi timezone before Hopsworks writes."""
     if not features_df.columns.is_unique:
@@ -121,17 +220,10 @@ def prepare_weather_features(features_df: pd.DataFrame) -> pd.DataFrame:
         raise ValueError(
             "Weather timestamps must be datetime values, not numeric epoch values."
         )
-    timestamps = pd.to_datetime(prepared["timestamp"], errors="raise")
-    if not pd.api.types.is_datetime64_any_dtype(timestamps.dtype):
-        raise ValueError("Weather timestamps must have one consistent timezone.")
-    if timestamps.isna().any():
-        raise ValueError("Weather timestamps cannot be null.")
-    if isinstance(timestamps.dtype, pd.DatetimeTZDtype):
-        timestamps = timestamps.dt.tz_convert(KARACHI_TZ)
-    else:
-        timestamps = timestamps.dt.tz_localize(KARACHI_TZ)
-    prepared["timestamp"] = timestamps.astype(
-        pd.DatetimeTZDtype(unit="ms", tz=KARACHI_TZ)
+    prepared = prepare_hudi_upsert(
+        prepared,
+        ["timestamp"],
+        precombine_key=WEATHER_HUDI_PRECOMBINE_KEY,
     )
 
     integer_columns = [
@@ -152,9 +244,6 @@ def prepare_weather_features(features_df: pd.DataFrame) -> pd.DataFrame:
                 prepared[column], errors="raise"
             ).astype("float64")
 
-    prepared[WEATHER_HUDI_PRECOMBINE_KEY] = np.full(
-        len(prepared), time.time_ns(), dtype="int64"
-    )
     return prepared
 
 
@@ -180,39 +269,16 @@ def get_or_create_weather_feature_group(
     feature_group_version: int = WEATHER_FEATURE_GROUP_VERSION,
 ):
     """Create the weather group with its declared schema and reject drift."""
-    from hsfs import feature
-
-    schema = [
-        feature.Feature(name=name, type=feature_type)
-        for name, feature_type in WEATHER_FEATURE_SCHEMA.items()
-    ]
-    feature_group = feature_store.get_or_create_feature_group(
+    return get_or_create_hudi_feature_group(
+        feature_store,
         name=feature_group_name,
         version=feature_group_version,
-        features=schema,
+        schema=WEATHER_FEATURE_SCHEMA,
         primary_key=["timestamp"],
-        hudi_precombine_key=WEATHER_HUDI_PRECOMBINE_KEY,
+        precombine_key=WEATHER_HUDI_PRECOMBINE_KEY,
         event_time="timestamp",
         description="Weather and air quality features from Open-Meteo and OpenAQ",
-        online_enabled=False,
-        time_travel_format="HUDI",
     )
-    actual_schema = {
-        column.name: (column.type or "").lower()
-        for column in feature_group.schema
-    }
-    expected_schema = {
-        name: feature_type.lower()
-        for name, feature_type in WEATHER_FEATURE_SCHEMA.items()
-    }
-    if actual_schema != expected_schema:
-        raise ValueError(
-            f"Hopsworks feature group {feature_group_name!r} "
-            f"v{feature_group_version} has schema {actual_schema}, "
-            f"expected {expected_schema}. No rows were written; recreate the "
-            f"feature group with the expected schema before retrying."
-        )
-    return feature_group
 
 
 # ---------------------------------------------------------------------------
