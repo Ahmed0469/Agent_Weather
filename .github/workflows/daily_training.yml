@@ -35,4 +35,4 @@ jobs:
           HOPSWORKS_PROJECT: ${{ secrets.HOPSWORKS_PROJECT }}
           HOPSWORKS_HOST: ${{ secrets.HOPSWORKS_HOST }}
         run: |
-          python src\model_training\train_models.py
+          python src/model_training/train_models.py

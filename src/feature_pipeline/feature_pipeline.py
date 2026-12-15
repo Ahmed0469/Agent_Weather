@@ -1063,10 +1063,12 @@ def _insert_batch_with_retry(
     *,
     max_retries: int = 1,
     timeout_seconds: int = 300,
+    retry_delay_seconds: int = 30,
 ) -> bool:
     """Insert one batch into Hopsworks, waiting for the job to finish.
 
-    Retries ``max_retries`` times on any failure (including a timeout).
+    Retries ``max_retries`` times on any failure (including a timeout), waiting
+    ``retry_delay_seconds`` before each retry attempt.
     Returns ``True`` on success, ``False`` when all attempts are exhausted so the
     caller can fall back to the locally saved CSV.
     """
@@ -1094,6 +1096,13 @@ def _insert_batch_with_retry(
                 timeout_seconds,
             )
             if attempt <= max_retries:
+                logger.info(
+                    "Waiting %ds before retry attempt %d/%d...",
+                    retry_delay_seconds,
+                    attempt + 1,
+                    max_retries + 1,
+                )
+                time.sleep(retry_delay_seconds)
                 continue
             logger.error(
                 "Hopsworks insert timed out after %d attempts; falling back to local CSV only.",
@@ -1108,14 +1117,20 @@ def _insert_batch_with_retry(
                 exc,
             )
             if attempt <= max_retries:
+                logger.info(
+                    "Waiting %ds before retry attempt %d/%d...",
+                    retry_delay_seconds,
+                    attempt + 1,
+                    max_retries + 1,
+                )
+                time.sleep(retry_delay_seconds)
                 continue
             logger.error(
                 "Hopsworks insert failed after %d attempts; falling back to local CSV only.",
                 max_retries + 1,
             )
             return False
-
-
+        
 # ---------------------------------------------------------------------------
 # Hopsworks Feature Store integration
 # ---------------------------------------------------------------------------

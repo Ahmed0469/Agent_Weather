@@ -3,6 +3,10 @@ name: Run Feature Pipeline Hourly
 on:
   workflow_dispatch:  # Allow manual runs
 
+permissions:
+  contents: read
+  issues: write
+
 env:
   PYTHON_VERSION: '3.12'
 
@@ -28,6 +32,7 @@ jobs:
 
       - name: Run feature pipeline
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WEATHER_LAT: ${{ secrets.WEATHER_LAT }}
           WEATHER_LON: ${{ secrets.WEATHER_LON }}
           OPENAQ_API_KEY: ${{ secrets.OPENAQ_API_KEY }}

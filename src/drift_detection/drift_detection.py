@@ -8,6 +8,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+import os
+import requests
 
 import joblib
 import numpy as np
@@ -769,6 +771,72 @@ def _save_drift_state(feature_drift_count: int) -> None:
     """No-op: drift state is read from Hopsworks drift log, not a local file."""
     pass
 
+def alert_team_via_github_issue(
+    summary: dict[str, bool | int],
+    feature_results: pd.DataFrame,
+    model_results: pd.DataFrame,
+) -> None:
+    """Open a GitHub Issue when drift triggers retraining (uses built-in GITHUB_TOKEN)."""
+    token = os.getenv("GITHUB_TOKEN")
+    repo = os.getenv("GITHUB_REPOSITORY")  # Automatically set in GitHub Actions (e.g. "user/Agent_Weather")
+    if not token or not repo:
+        logger.info("Skipping GitHub Issue alert (GITHUB_TOKEN or GITHUB_REPOSITORY not set).")
+        return
+
+    now_str = pd.Timestamp.now(tz=KARACHI_TZ).strftime("%Y-%m-%d %H:%M PKT")
+    drifted_features = feature_results.loc[
+        feature_results["shift_drifted"], ["feature", "shift"]
+    ]
+    drifted_models = (
+        model_results.loc[model_results["drifted"], ["metric", "score_type", "recent_score", "threshold"]]
+        if not model_results.empty
+        else pd.DataFrame()
+    )
+
+    lines = [
+        f"### Drift Alert & Retraining Triggered ({now_str})",
+        "",
+        f"- **Drifted Feature Groups:** {summary['feature_drift_count']} (Persistence met: `{summary['persistence_met']}`)",
+        f"- **Drifted Models:** {summary['model_drift_count']}",
+        "- **Action Taken:** Retraining pipeline triggered automatically.",
+        "",
+    ]
+
+    if not drifted_features.empty:
+        lines.append("#### Shifted Features (`shift > 1.5`)")
+        for row in drifted_features.itertuples(index=False):
+            lines.append(f"- `{row.feature}`: shift = `{row.shift:.4f}`")
+        lines.append("")
+
+    if not drifted_models.empty:
+        lines.append("#### Degraded Models")
+        for row in drifted_models.itertuples(index=False):
+            lines.append(
+                f"- `{row.metric}` ({row.score_type}): `{row.recent_score:.4f}` > threshold `{row.threshold:.4f}`"
+            )
+        lines.append("")
+
+    payload = {
+        "title": f"[Drift Alert] Model retraining triggered ({now_str})",
+        "body": "\n".join(lines),
+        "labels": ["drift-alert", "automated"],
+    }
+
+    try:
+        resp = requests.post(
+            f"https://github.com{repo}/issues",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+            },
+            json=payload,
+            timeout=15,
+        )
+        resp.raise_for_status()
+        issue_url = resp.json().get("html_url", "")
+        logger.info("Opened team drift alert GitHub Issue: %s", issue_url)
+    except Exception as exc:
+        logger.warning("Failed to open GitHub Issue for drift alert: %s", exc)
 
 def main() -> dict[str, bool | int]:
     project = _hopsworks_project()
@@ -873,6 +941,9 @@ def main() -> dict[str, bool | int]:
         "persistence_met": persistence_met,
     }
     logger.info("Drift summary: %s", summary)
+
+    if trigger_retrain:
+        alert_team_via_github_issue(summary, results, model_results)
 
     return summary
 
