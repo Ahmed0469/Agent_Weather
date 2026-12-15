@@ -1,4 +1,6 @@
-"""LangGraph pipeline connecting hourly data ingestion, Forecast Agent, drift detection, and retraining."""
+"""LangGraph pipeline connecting hourly data ingestion, Forecast Agent, Alert Agent,
+conditional Alert-Triggered Weather Report Agent, Drift Detection, and Retraining.
+"""
 
 from __future__ import annotations
 
@@ -24,6 +26,8 @@ load_dotenv()
 from inference_pipeline.inference import run_inference
 from drift_detection.drift_detection import main as run_drift_detection
 from feature_pipeline.feature_pipeline import KARACHI_TZ, run_ingestion
+from alert_report_agents.alert_agent import run_alert_agent
+from alert_report_agents.weather_report_agent import update_report_with_alerts
 
 logger = logging.getLogger("agent_graph")
 logging.basicConfig(
@@ -31,23 +35,28 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 
-# Guard threshold: refuse to forecast if the newest ingested row is older than this
 MAX_DATA_STALENESS_HOURS = 3
 
 
 class WeatherAgentState(TypedDict, total=False):
-    # Ingestion state
     ingestion_ok: bool
     ingested_timestamp: Optional[str]
     ingestion_error: Optional[str]
 
-    # Forecast (Inference) state
     forecast_ok: bool
     forecast_time: Optional[str]
     predictions: Optional[dict[str, float]]
     forecast_error: Optional[str]
 
-    # Drift and retraining state
+    alerts: Optional[list[dict]]
+    alert_ok: bool
+    alert_error: Optional[str]
+
+    weather_report: Optional[str]
+    report_source: Optional[str]
+    report_ok: bool
+    report_error: Optional[str]
+
     drift_ok: bool
     drift_summary: Optional[dict[str, bool | int]]
     drift_error: Optional[str]
@@ -55,11 +64,7 @@ class WeatherAgentState(TypedDict, total=False):
     retraining_error: Optional[str]
 
 
-# --------------------------------------------------------------------------- #
-# Node 1: Hourly Data Ingestion
-# --------------------------------------------------------------------------- #
 def ingestion_node(state: WeatherAgentState) -> WeatherAgentState:
-    """Run hourly API ingestion & feature engineering into Hopsworks."""
     logger.info("[Node: ingest] Starting hourly data ingestion...")
     try:
         features_df = run_ingestion()
@@ -68,8 +73,6 @@ def ingestion_node(state: WeatherAgentState) -> WeatherAgentState:
             raise ValueError("Ingestion returned an empty DataFrame or missing 'timestamp' column")
 
         ingested_ts = pd.to_datetime(features_df["timestamp"].iloc[-1])
-
-        # Localize naive Karachi timestamps properly before comparing to current time
         tz_khi = KARACHI_TZ if KARACHI_TZ is not None else ZoneInfo("Asia/Karachi")
         ts_khi = (
             ingested_ts.tz_localize(tz_khi)
@@ -97,41 +100,24 @@ def ingestion_node(state: WeatherAgentState) -> WeatherAgentState:
             "ingested_timestamp": str(ts_khi),
             "ingestion_error": None,
         }
-
     except Exception as exc:
         logger.exception("[Node: ingest] Failed: %s", exc)
-        return {
-            "ingestion_ok": False,
-            "ingestion_error": str(exc),
-        }
+        return {"ingestion_ok": False, "ingestion_error": str(exc)}
 
 
-# --------------------------------------------------------------------------- #
-# Guard: Conditional Routing After Ingestion
-# --------------------------------------------------------------------------- #
 def route_after_ingestion(state: WeatherAgentState) -> str:
-    """Only proceed to Forecast Agent if ingestion succeeded and data is fresh."""
     if state.get("ingestion_ok"):
         return "forecast"
-    logger.warning(
-        "[Guard] Skipping Forecast node because ingestion failed: %s",
-        state.get("ingestion_error"),
-    )
+    logger.warning("[Guard] Skipping Forecast node because ingestion failed: %s", state.get("ingestion_error"))
     return END
 
 
-# --------------------------------------------------------------------------- #
-# Node 2: Forecast Agent (24h Inference)
-# --------------------------------------------------------------------------- #
 def forecast_node(state: WeatherAgentState) -> WeatherAgentState:
-    """Fetch latest features & best models, generate 24h forecast, and log to Hopsworks."""
     logger.info("[Node: forecast] Starting 24-hour-ahead forecast...")
     try:
         predictions, forecast_time = run_inference()
 
-        if not predictions or any(
-            v is None or not pd.notna(v) for v in predictions.values()
-        ):
+        if not predictions or any(v is None or not pd.notna(v) for v in predictions.values()):
             raise ValueError(f"Invalid or NaN predictions produced: {predictions}")
 
         logger.info(
@@ -145,60 +131,79 @@ def forecast_node(state: WeatherAgentState) -> WeatherAgentState:
             "predictions": predictions,
             "forecast_error": None,
         }
-
     except Exception as exc:
         logger.exception("[Node: forecast] Failed: %s", exc)
+        return {"forecast_ok": False, "forecast_error": str(exc)}
+
+
+def route_after_forecast(state: WeatherAgentState) -> str:
+    if state.get("forecast_ok"):
+        return "alert"
+    logger.warning("[Guard] Skipping Alert node because inference failed")
+    return END
+
+
+def alert_node(state: WeatherAgentState) -> WeatherAgentState:
+    logger.info("[Node: alert] Running Alert Agent...")
+    try:
+        alerts = run_alert_agent(state.get("predictions") or {})
+        logger.info("[Node: alert] Completed with %d active alert(s).", len(alerts))
+        return {"alerts": alerts, "alert_ok": True, "alert_error": None}
+    except Exception as exc:
+        logger.exception("[Node: alert] Failed: %s", exc)
+        return {"alert_ok": False, "alert_error": str(exc)}
+
+
+def route_after_alert(state: WeatherAgentState) -> str:
+    """Invoke Weather Report Agent during hourly runs ONLY when alerts trigger."""
+    if not state.get("alert_ok"):
+        logger.warning("[Router] Alert node failed; skipping report update and proceeding to drift.")
+        return "drift"
+
+    alerts = state.get("alerts") or []
+    if len(alerts) > 0:
+        logger.info("[Router] %d alert(s) triggered -> routing to Weather Report Agent.", len(alerts))
+        return "report"
+
+    logger.info("[Router] 0 alerts triggered -> skipping Weather Report Agent (daily report runs via GitHub Actions).")
+    return "drift"
+
+
+def report_node(state: WeatherAgentState) -> WeatherAgentState:
+    logger.info("[Node: report] Running Alert-Triggered Weather Report Agent...")
+    try:
+        report, source = update_report_with_alerts(
+            state.get("predictions") or {},
+            state.get("alerts") or [],
+        )
+        logger.info("[Node: report] Completed alert-integrated report via '%s'.", source)
         return {
-            "forecast_ok": False,
-            "forecast_error": str(exc),
+            "weather_report": report,
+            "report_source": source,
+            "report_ok": True,
+            "report_error": None,
         }
+    except Exception as exc:
+        logger.exception("[Node: report] Failed: %s", exc)
+        return {"report_ok": False, "report_error": str(exc)}
 
 
-# --------------------------------------------------------------------------- #
-# Node 3: Feature and Model Drift Detection
-# --------------------------------------------------------------------------- #
 def drift_node(state: WeatherAgentState) -> WeatherAgentState:
-    """Evaluate matured forecasts and recent features after inference."""
-    logger.info(
-        "[Node: drift] Checking drift after forecast for %s...",
-        state.get("forecast_time"),
-    )
+    logger.info("[Node: drift] Checking drift after forecast for %s...", state.get("forecast_time"))
     try:
         summary = run_drift_detection()
         logger.info("[Node: drift] Completed: %s", summary)
-        return {
-            "drift_ok": True,
-            "drift_summary": summary,
-            "drift_error": None,
-        }
+        return {"drift_ok": True, "drift_summary": summary, "drift_error": None}
     except Exception as exc:
         logger.exception("[Node: drift] Failed: %s", exc)
         return {"drift_ok": False, "drift_error": str(exc)}
 
 
-def route_after_forecast(state: WeatherAgentState) -> str:
-    """Only run drift checks after a successful inference pass."""
-    if state.get("forecast_ok"):
-        return "drift"
-    logger.warning("[Guard] Skipping drift detection because inference failed")
-    return END
-
-
-# --------------------------------------------------------------------------- #
-# Node 4: Model Retraining
-# --------------------------------------------------------------------------- #
 def retraining_node(state: WeatherAgentState) -> WeatherAgentState:
-    """Retrain models when drift detection requests it."""
-    logger.warning(
-        "[Node: retrain] Drift detected (%s); starting model training...",
-        state.get("drift_summary"),
-    )
+    logger.warning("[Node: retrain] Drift detected (%s); starting model training...", state.get("drift_summary"))
     try:
         subprocess.run(
-            [
-                sys.executable,
-                str(REPO_ROOT / "src" / "model_training" / "train_models.py"),
-            ],
+            [sys.executable, str(REPO_ROOT / "src" / "model_training" / "train_models.py")],
             cwd=REPO_ROOT,
             check=True,
         )
@@ -210,7 +215,6 @@ def retraining_node(state: WeatherAgentState) -> WeatherAgentState:
 
 
 def route_after_drift(state: WeatherAgentState) -> str:
-    """Retrain only when drift checks completed and drift is detected."""
     summary = state.get("drift_summary") or {}
     if state.get("drift_ok") and summary.get("drift_detected"):
         return "retrain"
@@ -218,42 +222,22 @@ def route_after_drift(state: WeatherAgentState) -> str:
     return END
 
 
-# --------------------------------------------------------------------------- #
-# Graph Assembly & Entrypoint
-# --------------------------------------------------------------------------- #
 def build_graph():
     workflow = StateGraph(WeatherAgentState)
 
     workflow.add_node("ingest", ingestion_node)
     workflow.add_node("forecast", forecast_node)
+    workflow.add_node("alert", alert_node)
+    workflow.add_node("report", report_node)
     workflow.add_node("drift", drift_node)
     workflow.add_node("retrain", retraining_node)
 
     workflow.set_entry_point("ingest")
-    workflow.add_conditional_edges(
-        "ingest",
-        route_after_ingestion,
-        {
-            "forecast": "forecast",
-            END: END,
-        },
-    )
-    workflow.add_conditional_edges(
-        "forecast",
-        route_after_forecast,
-        {
-            "drift": "drift",
-            END: END,
-        },
-    )
-    workflow.add_conditional_edges(
-        "drift",
-        route_after_drift,
-        {
-            "retrain": "retrain",
-            END: END,
-        },
-    )
+    workflow.add_conditional_edges("ingest", route_after_ingestion, {"forecast": "forecast", END: END})
+    workflow.add_conditional_edges("forecast", route_after_forecast, {"alert": "alert", END: END})
+    workflow.add_conditional_edges("alert", route_after_alert, {"report": "report", "drift": "drift"})
+    workflow.add_edge("report", "drift")
+    workflow.add_conditional_edges("drift", route_after_drift, {"retrain": "retrain", END: END})
     workflow.add_edge("retrain", END)
 
     return workflow.compile()
@@ -261,15 +245,15 @@ def build_graph():
 
 def run_pipeline() -> WeatherAgentState:
     app = build_graph()
-    final_state = app.invoke({})
+    final_state = app.invoke({"report_ok": True})
 
     drift_summary = final_state.get("drift_summary") or {}
-    retraining_failed = (
-        drift_summary.get("drift_detected") and not final_state.get("retraining_ok")
-    )
+    retraining_failed = drift_summary.get("drift_detected") and not final_state.get("retraining_ok")
     if (
         not final_state.get("ingestion_ok")
         or not final_state.get("forecast_ok")
+        or not final_state.get("alert_ok")
+        or not final_state.get("report_ok")
         or (final_state.get("forecast_ok") and not final_state.get("drift_ok"))
         or retraining_failed
     ):
@@ -277,6 +261,8 @@ def run_pipeline() -> WeatherAgentState:
             f"Pipeline finished with errors — "
             f"ingestion_error={final_state.get('ingestion_error')}, "
             f"forecast_error={final_state.get('forecast_error')}, "
+            f"alert_error={final_state.get('alert_error')}, "
+            f"report_error={final_state.get('report_error')}, "
             f"drift_error={final_state.get('drift_error')}, "
             f"retraining_error={final_state.get('retraining_error')}"
         )

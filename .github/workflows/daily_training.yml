@@ -36,3 +36,14 @@ jobs:
           HOPSWORKS_HOST: ${{ secrets.HOPSWORKS_HOST }}
         run: |
           python src/model_training/train_models.py
+
+      - name: Generate daily 24-hour weather report
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+          HOPSWORKS_PROJECT: ${{ secrets.HOPSWORKS_PROJECT }}
+          HOPSWORKS_HOST: ${{ secrets.HOPSWORKS_HOST }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GROQ_MODEL: ${{ secrets.GROQ_MODEL }}
+          GROQ_API_URL: ${{ secrets.GROQ_API_URL }}
+        run: |
+          python src/alert_report_agents/weather_report_agent.py --daily
