@@ -343,28 +343,86 @@ def _local_merge_report_with_alerts(prior_report_text: str, alerts: list[dict[st
     )
 
 
+def _alert_signature(alerts: list[dict[str, Any]]) -> set[tuple[str, str, str]]:
+    """Build a canonical signature of active alerts (metric, label, severity)
+    so minor float fluctuations (e.g., PM2.5 102.8 -> 103.1) do not trigger
+    duplicate reports when the hazard state has not changed.
+    """
+    return {
+        (
+            str(a.get("metric", "")),
+            str(a.get("label", "")),
+            str(a.get("severity", "")),
+        )
+        for a in alerts
+    }
+
+
+def _parse_prior_alerts(prior_record: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Extract the list of alerts stored in the latest `weather_reports` row."""
+    if not prior_record:
+        return []
+    raw_json = prior_record.get("alerts_json")
+    if not raw_json:
+        return []
+    try:
+        parsed = json.loads(raw_json)
+        return parsed if isinstance(parsed, list) else []
+    except (json.JSONDecodeError, TypeError):
+        return []
+
+
 def update_report_with_alerts(
     predictions: dict[str, float],
     alerts: list[dict[str, Any]],
 ) -> tuple[str, str]:
-    """Fetch the last saved report from Hopsworks and rewrite it incorporating new alerts."""
-    logger.info("[Report Agent: Alert-Update] Updating weather report with %d active alert(s)...", len(alerts))
-    if not alerts:
-        logger.info("[Report Agent: Alert-Update] No alerts provided; skipping update.")
-        return "", "skipped"
-
+    """Fetch the last saved report from Hopsworks and rewrite it ONLY if the
+    alert state changed (new hazard, changed severity/metric, or recovery).
+    """
     prior_record = _fetch_latest_saved_report()
     prior_text = prior_record.get("report_text", "") if prior_record else ""
+    prior_alerts = _parse_prior_alerts(prior_record)
 
-    # If no prior daily report exists yet in Hopsworks, build a fresh full-day base first
+    current_sig = _alert_signature(alerts)
+    prior_sig = _alert_signature(prior_alerts)
+
+    # Case 1: Identical alert state already persisted in Hopsworks -> skip
+    if current_sig == prior_sig and prior_text.strip():
+        logger.info(
+            "[Report Agent: Alert-Update] Alert state unchanged (%s); "
+            "skipping duplicate LLM call and Hopsworks write.",
+            sorted(current_sig),
+        )
+        return prior_text, "unchanged_skipped"
+
+    # Case 2: Unhealthy -> Healthy transition (prior report had alerts, now 0 alerts)
+    if not alerts and prior_alerts:
+        logger.info(
+            "[Report Agent: Recovery] Hazards cleared (%s -> healthy); "
+            "generating all-clear weather bulletin.",
+            sorted(prior_sig),
+        )
+        return generate_daily_full_day_report(alerts=[])
+
+    if not alerts:
+        logger.info("[Report Agent: Alert-Update] No active alerts and prior state was healthy; skipping.")
+        return prior_text, "skipped"
+
+    logger.info(
+        "[Report Agent: Alert-Update] Alert state changed (%s -> %s); updating report...",
+        sorted(prior_sig) if prior_sig else "healthy",
+        sorted(current_sig),
+    )
+
+    # Build baseline full-day context if no prior report exists in Hopsworks yet
     if not prior_text.strip():
-        logger.warning("[Report Agent: Alert-Update] No prior report found in Hopsworks; synthesizing 24h baseline first.")
+        logger.warning("[Report Agent: Alert-Update] No prior report found; synthesizing 24h baseline first.")
         try:
             df_24h = _fetch_last_24_forecast_entries()
             day_summary = _summarize_24h_dataframe(df_24h)
             prior_text = _local_full_day_broadcast(day_summary, [])
         except Exception as exc:
-            logger.warning("[Report Agent: Alert-Update] Could not build 24h baseline (%s); using current snapshot.", exc)
+            logger.warning("[Report Agent: Alert-Update] Could not build 24h baseline (%s); using snapshot.", exc)
             day_summary = {"snapshot_predictions": predictions}
             prior_text = f"Current 24-hour forecast snapshot for Karachi: {json.dumps(predictions)}."
     else:
@@ -372,14 +430,14 @@ def update_report_with_alerts(
 
     system_prompt = (
         "You are Karachi's chief broadcast meteorologist issuing an urgent weather bulletin update. "
-        "You are given the previously published daily weather report and newly triggered hazard alerts. "
+        "You are given the previously published weather report and the updated hazard alerts. "
         "Rewrite the broadcast report into a cohesive 2-to-3 paragraph news bulletin that preserves the full-day "
-        "weather context while prominently integrating the new hazard alerts and safety guidance for the general public, "
+        "weather context while prominently integrating the current hazard alerts and safety guidance for the general public, "
         "sensitive groups, and outdoor workers."
     )
     user_prompt = (
-        f"Previous Saved Daily Weather Report:\n{prior_text}\n\n"
-        f"Newly Triggered Hazard Alerts:\n{json.dumps(alerts, indent=2)}"
+        f"Previous Saved Weather Report:\n{prior_text}\n\n"
+        f"Current Active Hazard Alerts:\n{json.dumps(alerts, indent=2)}"
     )
 
     llm_report, latency_ms, combined_prompt, call_err = invoke_groq_raw(
@@ -387,7 +445,7 @@ def update_report_with_alerts(
     )
 
     if llm_report:
-        log_agent_call("weather_report_agent", combined_prompt, llm_report, latency_ms, "success", "None")
+        log_agent_call("weather_report_agent", combined_prompt, llm_report, latency_ms, "success", "")
         report_text = llm_report
         source = "groq_llm"
         logger.info("[Report Agent: Alert-Update] Generated alert-integrated report via Groq LLM.")

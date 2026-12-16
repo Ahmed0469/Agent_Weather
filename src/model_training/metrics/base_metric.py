@@ -561,7 +561,7 @@ class BaseMetricModel:
                     "[%s] RF tuned best params: %s (score=%.4f)",
                     self.metric_name, cv.best_params_, -cv.best_score_,
                 )
-                y_pred = model_obj.predict(Xval)
+                y_pred = self._restore_target(model_obj.predict(Xval))
                 result = self.eval_regressor("random_forest_tuned", y_pred)
 
             result.note = f"{result.note} | params={cv.best_params_}"

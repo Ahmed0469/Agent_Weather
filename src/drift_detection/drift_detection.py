@@ -824,7 +824,7 @@ def alert_team_via_github_issue(
 
     try:
         resp = requests.post(
-            f"https://github.com{repo}/issues",
+            f"https://github.com/{repo}/issues",
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",

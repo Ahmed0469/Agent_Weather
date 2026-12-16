@@ -155,18 +155,28 @@ def alert_node(state: WeatherAgentState) -> WeatherAgentState:
 
 
 def route_after_alert(state: WeatherAgentState) -> str:
-    """Invoke Weather Report Agent during hourly runs ONLY when alerts trigger."""
+    """Route to Weather Report Agent when alerts are active (to check for new/changed hazards)
+    or when alerts just cleared (to publish an all-clear update).
+    """
     if not state.get("alert_ok"):
         logger.warning("[Router] Alert node failed; skipping report update and proceeding to drift.")
         return "drift"
 
     alerts = state.get("alerts") or []
     if len(alerts) > 0:
-        logger.info("[Router] %d alert(s) triggered -> routing to Weather Report Agent.", len(alerts))
+        logger.info("[Router] %d alert(s) active -> checking Weather Report Agent for state change.", len(alerts))
         return "report"
 
-    logger.info("[Router] 0 alerts triggered -> skipping Weather Report Agent (daily report runs via GitHub Actions).")
+    # Check if previous saved report had active alerts (Unhealthy -> Healthy transition)
+    from alert_report_agents.weather_report_agent import _fetch_latest_saved_report
+    prior = _fetch_latest_saved_report()
+    if prior and int(prior.get("alert_count") or 0) > 0:
+        logger.info("[Router] Alerts cleared (Unhealthy -> Healthy) -> routing to Weather Report Agent.")
+        return "report"
+
+    logger.info("[Router] 0 alerts active and prior state healthy -> skipping Weather Report Agent.")
     return "drift"
+
 
 
 def report_node(state: WeatherAgentState) -> WeatherAgentState:
