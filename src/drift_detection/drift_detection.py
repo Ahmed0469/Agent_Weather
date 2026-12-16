@@ -413,12 +413,19 @@ def compare_model_performance(
     forecasts["time"] = _hopsworks_karachi_timestamps(forecasts["time"])
     observations["timestamp"] = _karachi_timestamps(observations["timestamp"])
 
-    if "precip_mm" in observations.columns:
-        # Resampling prevents missing timestamps from making a 24-row window span >24 hours.
-        precipitation = pd.Series(
-            pd.to_numeric(observations["precip_mm"], errors="coerce").to_numpy(),
-            index=observations["timestamp"],
-        ).resample("h").asfreq()
+    if "precip_roll_sum_24h" in observations.columns:
+        roll_sum = pd.to_numeric(observations["precip_roll_sum_24h"], errors="coerce")
+        observations["target_rain_binary"] = roll_sum.gt(0).where(roll_sum.notna()).astype(float)
+    elif "precip_mm" in observations.columns:
+        precipitation = (
+            pd.Series(
+                pd.to_numeric(observations["precip_mm"], errors="coerce").to_numpy(),
+                index=observations["timestamp"],
+            )
+            .resample("h")
+            .asfreq()
+            .ffill(limit=2)
+        )
         rain_max = precipitation.rolling(
             window=FORECAST_HORIZON_HOURS, min_periods=FORECAST_HORIZON_HOURS
         ).max()

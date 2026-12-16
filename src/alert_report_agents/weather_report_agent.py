@@ -33,6 +33,7 @@ from alert_report_agents.agent_utils import (
     log_agent_call,
 )
 from feature_pipeline.feature_pipeline import _insert_batch_with_retry, prepare_hudi_upsert
+from alert_report_agents.alert_agent import aggregate_group_advisories
 
 logger = logging.getLogger("weather_report_agent")
 
@@ -53,6 +54,8 @@ WEATHER_REPORTS_SCHEMA = {
     PRECOMBINE_KEY: "bigint",
 }
 
+_UNSET = object()
+_PRIOR_REPORT_CACHE: Any = _UNSET
 
 def _wind_deg_to_compass(deg: float) -> str:
     if pd.isna(deg):
@@ -154,6 +157,19 @@ def _summarize_24h_dataframe(df_24h: pd.DataFrame) -> dict[str, Any]:
         "hourly_timeline": hourly_timeline,
     }
 
+def _format_advisory_sections(alerts: list[dict[str, Any]]) -> str:
+    grouped = aggregate_group_advisories(alerts)
+    group_titles = [
+        ("general_public", "General Public"),
+        ("sensitive_groups", "Sensitive Groups"),
+        ("outdoor_workers", "Outdoor Workers"),
+    ]
+    lines = []
+    for key, title in group_titles:
+        items = grouped.get(key) or []
+        if items:
+            lines.append(f"- {title}: {' '.join(items)}")
+    return "\n".join(lines)
 
 def _local_full_day_broadcast(summary: dict[str, Any], alerts: list[dict[str, Any]]) -> str:
     """Natural broadcast-meteorologist fallback covering the complete 24-hour cycle."""
@@ -187,20 +203,25 @@ def _local_full_day_broadcast(summary: dict[str, Any], alerts: list[dict[str, An
 
     if alerts:
         alert_details = "; ".join(
-        f"{a['label']} at {a['forecast_display']} ({a['description']})" for a in alerts
+            f"{a['label']} at {a['forecast_display']} ({a['description']})" for a in alerts
         )
+        advisory_block = _format_advisory_sections(alerts)
         p3 = (
-        f"\n\nWeather & Air Quality Alert Update: Active advisories are in effect for {alert_details}. "
-        "The general public should limit prolonged outdoor exposure, sensitive groups should stay indoors, "
-        "and outdoor workers should take frequent shaded breaks and wear protective gear."
+            f"\n\nWeather & Air Quality Alert Update: Active advisories are in effect for {alert_details}.\n"
+            f"{advisory_block}"
         )
         return f"{p1}\n\n{p2}{p3}"
 
     return f"{p1}\n\n{p2}"
 
 
-def _fetch_latest_saved_report() -> dict[str, Any] | None:
+def _fetch_latest_saved_report(use_cache: bool = True) -> dict[str, Any] | None:
     """Retrieve the most recent weather report stored in Hopsworks `weather_reports`."""
+    global _PRIOR_REPORT_CACHE
+    if use_cache and _PRIOR_REPORT_CACHE is not _UNSET:
+        logger.debug("[Report Agent] Returning cached prior report for current run.")
+        return _PRIOR_REPORT_CACHE
+
     fs = get_feature_store()
     if fs is None:
         logger.warning("[Report Agent] Hopsworks unavailable; cannot fetch prior report.")
@@ -211,6 +232,7 @@ def _fetch_latest_saved_report() -> dict[str, Any] | None:
         df = fg.read()
         if df is None or df.empty:
             logger.info("[Report Agent] No existing reports found in '%s'.", WEATHER_REPORTS_FG)
+            _PRIOR_REPORT_CACHE = None
             return None
 
         sort_col = "ingest_time_ns" if "ingest_time_ns" in df.columns else "time"
@@ -221,6 +243,7 @@ def _fetch_latest_saved_report() -> dict[str, Any] | None:
             latest_row.get("time"),
             latest_row.get("report_type"),
         )
+        _PRIOR_REPORT_CACHE = latest_row
         return latest_row
     except Exception as exc:
         logger.warning("[Report Agent] Could not read prior report from '%s': %s", WEATHER_REPORTS_FG, exc)
@@ -239,12 +262,17 @@ def _persist_weather_report(
     floored_hour = now_pkt.floor("h")
     report_id = int(now_pkt.timestamp() * 1_000_000_000)
 
+    compact_alerts_json = json.dumps(alerts, separators=(",", ":"))
+    if len(compact_alerts_json) > 4000:
+        trimmed = [{k: v for k, v in a.items() if k != "description"} for a in alerts]
+        compact_alerts_json = json.dumps(trimmed, separators=(",", ":"))[:4000]
+
     entry = {
         "report_id": report_id,
         "time": floored_hour,
         "report_type": report_type,
         "alert_count": int(len(alerts)),
-        "alerts_json": json.dumps(alerts)[:4000],
+        "alerts_json": compact_alerts_json,
         "report_text": report_text[:4000],
         "report_source": report_source,
         "day_summary_json": json.dumps({k: v for k, v in day_summary.items() if k != "hourly_timeline"})[:3000],
@@ -277,6 +305,8 @@ def _persist_weather_report(
             precombine_key=PRECOMBINE_KEY,
         )
         _insert_batch_with_retry(fg, prepared, max_retries=1, retry_delay_seconds=15)
+        global _PRIOR_REPORT_CACHE
+        _PRIOR_REPORT_CACHE = entry
         logger.info("[Report Agent] Successfully saved report_id=%d to '%s'.", report_id, WEATHER_REPORTS_FG)
     except Exception as exc:
         logger.exception("[Report Agent] Failed to save weather report to Hopsworks: %s", exc)
@@ -327,20 +357,20 @@ def generate_daily_full_day_report(alerts: list[dict[str, Any]] | None = None) -
 # Mode 2: Alert-Triggered Report Update (Triggered by LangGraph on Alerts)
 # --------------------------------------------------------------------------- #
 def _local_merge_report_with_alerts(prior_report_text: str, alerts: list[dict[str, Any]]) -> str:
-    """Natural local broadcast fallback that weaves newly triggered alerts into the saved daily report."""
+    """Natural local broadcast fallback that weaves pre-written 3-group advisories into the saved daily report."""
     now_str = pd.Timestamp.now(tz=KARACHI_TZ).strftime("%I:%M %p PKT")
     alert_details = "; ".join(
         f"{a['label']} ({a['forecast_display']} — {a['description']})" for a in alerts
     )
+    advisory_block = _format_advisory_sections(alerts)
 
     return (
         f"BREAKING WEATHER & AIR QUALITY ADVISORY (Updated {now_str}): "
-        f"Forecasters have issued an urgent alert for Karachi due to {alert_details}. "
-        "General public: limit non-essential outdoor activity and monitor local updates. "
-        "Sensitive groups: remain indoors with windows closed and keep medications accessible. "
-        "Outdoor workers: follow strict hydration and shaded-rest intervals and use appropriate protective gear.\n\n"
+        f"Forecasters have issued an active alert for Karachi due to {alert_details}.\n"
+        f"{advisory_block}\n\n"
         f"Earlier Full-Day Outlook Context:\n{prior_report_text}"
     )
+
 
 
 def _alert_signature(alerts: list[dict[str, Any]]) -> set[tuple[str, str, str]]:
@@ -429,15 +459,17 @@ def update_report_with_alerts(
         day_summary = {"prior_report_id": prior_record.get("report_id")}
 
     system_prompt = (
-        "You are Karachi's chief broadcast meteorologist issuing an urgent weather bulletin update. "
-        "You are given the previously published weather report and the updated hazard alerts. "
-        "Rewrite the broadcast report into a cohesive 2-to-3 paragraph news bulletin that preserves the full-day "
-        "weather context while prominently integrating the current hazard alerts and safety guidance for the general public, "
-        "sensitive groups, and outdoor workers."
+    "You are Karachi's chief broadcast meteorologist issuing an urgent weather bulletin update. "
+    "You are given the previously published weather report, active hazard alerts, and pre-written safety "
+    "advisories from the Alert Agent for the General Public, Sensitive Groups, and Outdoor Workers. "
+    "Rewrite the broadcast report into a cohesive 2-to-3 paragraph news bulletin that preserves the full-day "
+    "weather context while accurately merging the Alert Agent's guidance for all three groups."
     )
+
     user_prompt = (
         f"Previous Saved Weather Report:\n{prior_text}\n\n"
-        f"Current Active Hazard Alerts:\n{json.dumps(alerts, indent=2)}"
+        f"Current Active Hazard Alerts:\n{json.dumps(alerts, indent=2)}\n\n"
+        f"Pre-Written Group Advisories to Merge:\n{_format_advisory_sections(alerts)}"
     )
 
     llm_report, latency_ms, combined_prompt, call_err = invoke_groq_raw(

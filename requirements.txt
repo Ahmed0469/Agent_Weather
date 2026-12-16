@@ -9,3 +9,6 @@ statsmodels>=0.14
 xgboost
 langgraph
 torch
+plotly
+shap
+streamlit
