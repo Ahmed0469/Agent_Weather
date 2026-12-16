@@ -80,7 +80,7 @@ def _hopsworks_project():
     )
 
 
-def fetch_best_model_bundle(metric: str, project : project.Project):
+def fetch_best_model_bundle(metric: str, project: project.Project):
     """Download the best registered model and its saved scaler state."""
     name = MODEL_NAMES[metric]
     higher_is_better = metric in CLASSIFIER_METRICS
@@ -103,6 +103,7 @@ def fetch_best_model_bundle(metric: str, project : project.Project):
     )
     return bundle["model"], bundle.get("scaler")
 
+
 def _get_required_lookback(bundles: dict[str, tuple[object, dict | None]]) -> int:
     """Return the maximum lookback window required across all loaded models."""
     max_lookback = 1
@@ -112,13 +113,13 @@ def _get_required_lookback(bundles: dict[str, tuple[object, dict | None]]) -> in
             max_lookback = max(max_lookback, int(input_shape[1]))
     return max_lookback
 
+
 def fetch_latest_features(project, lookback_hours: int = 24) -> pd.DataFrame:
     """Read the feature group sorted chronologically."""
     feature_store = project.get_feature_store()
     feature_group = feature_store.get_feature_group(
         name=FEATURE_GROUP_NAME, version=FEATURE_GROUP_VERSION
     )
-    # Add a 6-hour buffer in case of minor ingestion delays
     cutoff = pd.Timestamp.now(tz=ZoneInfo("Asia/Karachi")) - pd.Timedelta(
         hours=lookback_hours + 6
     )
@@ -139,8 +140,7 @@ def fetch_latest_features(project, lookback_hours: int = 24) -> pd.DataFrame:
         features["timestamp"]
     )
     features = features.sort_values("timestamp", kind="stable").reset_index(drop=True)
-    
-    # Slice strictly to the required lookback window
+
     recent_features = features.iloc[-lookback_hours:].reset_index(drop=True)
     if len(recent_features) < lookback_hours:
         logger.warning(
@@ -157,7 +157,6 @@ def fetch_latest_features(project, lookback_hours: int = 24) -> pd.DataFrame:
         recent_features["timestamp"].iloc[-1],
     )
     return recent_features
-
 
 
 def _standardise_row(raw: np.ndarray, scaler: dict) -> np.ndarray:
@@ -226,7 +225,6 @@ def predict_metric(
         X_poly_std = (X_poly - px_mean) / px_std
         pred = float(model_obj["model"].predict(X_poly_std)[0])
     else:
-        # Check if model expects a 3D sequence (e.g., Keras LSTM: (None, lookback, n_features))
         input_shape = getattr(model_obj, "input_shape", None)
         if isinstance(input_shape, tuple) and len(input_shape) == 3:
             lookback = int(input_shape[1])
@@ -257,9 +255,12 @@ def predict_metric(
             )
         pred += baseline_val
 
+    clip_range = scaler.get("clip_range")
+    if clip_range is not None:
+        lo, hi = clip_range
+        pred = float(np.clip(pred, lo, hi))
+
     return pred
-
-
 
 
 def ensure_forecast_ledger(project):
@@ -311,7 +312,6 @@ def write_forecast_ledger(
 def run_inference() -> tuple[dict[str, float], pd.Timestamp]:
     project = _hopsworks_project()
 
-    # 1. Fetch best models first to detect whether any LSTM requires a multi-hour window
     bundles = {
         metric: fetch_best_model_bundle(metric, project)
         for metric in MODEL_NAMES
@@ -319,13 +319,11 @@ def run_inference() -> tuple[dict[str, float], pd.Timestamp]:
     required_lookback = _get_required_lookback(bundles)
     logger.info("Required feature lookback window: %d hour(s)", required_lookback)
 
-    # 2. Fetch only the exact number of recent hours required
     features_df = fetch_latest_features(project, lookback_hours=required_lookback)
     data_time = pd.Timestamp(features_df["timestamp"].iloc[-1])
     forecast_time = data_time + pd.Timedelta(hours=FORECAST_HORIZON_HOURS)
     logger.info("Latest data time %s; forecasting for %s", data_time, forecast_time)
 
-    # 3. Predict every metric (LSTM uses all `lookback` rows; tabular models use `.iloc[-1]`)
     predictions = {}
     for metric, (model_obj, scaler) in bundles.items():
         predictions[metric] = predict_metric(metric, model_obj, scaler, features_df)
@@ -334,7 +332,6 @@ def run_inference() -> tuple[dict[str, float], pd.Timestamp]:
     ledger = ensure_forecast_ledger(project)
     write_forecast_ledger(ledger, forecast_time, predictions)
     return predictions, forecast_time
-
 
 
 if __name__ == "__main__":

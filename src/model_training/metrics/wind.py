@@ -2,15 +2,12 @@
 Wind forecasting models.
 
 Wind speed:
-  Regressor for wind_speed_ms 24 hours ahead.
+  Regressor for wind_speed_ms 24 hours ahead (clipped >= 0).
 Wind direction:
   Predicts wind_dir_sin and wind_dir_cos as TWO separate targets, then converts
   back with atan2(sin, cos). Raw degrees are never regressed because 359° and
-  1° are neighbours.
-
-Common + metric-specific features:
-  wind_speed_ms, wind_speed_diff_1h/3h, wind_speed_roll_mean_6h/24h,
-  wind_dir_sin/cos, temp_diff_3h, humidity_pct
+  1° are neighbours. Training samples are weighted by wind_speed_ms so calm-hour
+  directional noise does not distort the fit.
 """
 
 from __future__ import annotations
@@ -29,8 +26,11 @@ WIND_FEATURES = [
     "wind_speed_roll_mean_24h",
     "wind_dir_sin",
     "wind_dir_cos",
+    "temp_c",
     "temp_diff_3h",
+    "temp_roll_mean_24h",
     "humidity_pct",
+    "humidity_roll_mean_24h",
 ]
 
 
@@ -57,14 +57,23 @@ class WindSpeedModel(BaseMetricModel):
             feature_cols=WIND_FEATURES,
             metric_name="wind_speed",
             source_col=self.SOURCE_COL,
+            clip_range=(0.0, None),
         )
 
     def _train_extra_models(self):
         results = []
-        for trainer in (self.train_ridge, self.train_ridge_polynomial, self.train_random_forest, self.train_random_forest_tuned, self.train_extratrees, self.train_xgboost, self.train_lstm, self.train_sarimax):
+        for trainer in (
+            self.train_ridge,
+            self.train_ridge_polynomial,
+            self.train_random_forest,
+            self.train_random_forest_tuned,
+            self.train_extratrees,
+            self.train_xgboost,
+            self.train_lstm,
+            self.train_sarimax,
+        ):
             result = trainer()
             if result is not None:
-                # result is now (EvalResult, model) tuple
                 results.append(result)
         return results
 
@@ -73,9 +82,8 @@ class WindDirectionModel(BaseMetricModel):
     """
     Wind direction: sin and cos are trained as a single pair (one model family
     for both), scored jointly on the decoded angle using circular MAE in degrees.
-    Raw degrees are never regressed — 359° and 1° are neighbours.
-
-    The registered object is a dict bundle: {"family": str, "sin": model, "cos": model}.
+    All models fit on standardised inputs and wind-speed sample weights so
+    inference_pipeline (which standardises inputs) matches training exactly.
     """
 
     TARGET_SIN = "target_wind_dir_sin"
@@ -94,65 +102,66 @@ class WindDirectionModel(BaseMetricModel):
         train_rows = self.df.iloc[self.train_row_indices]
         val_rows = self.df.iloc[self.val_row_indices]
 
-        # Targets: 24h-ahead shifted sin/cos.
-        sin_target_train = train_rows[self.TARGET_SIN].astype(float).to_numpy()
-        sin_target_val = val_rows[self.TARGET_SIN].astype(float).to_numpy()
-        cos_target_train = train_rows[self.TARGET_COS].astype(float).to_numpy()
-        cos_target_val = val_rows[self.TARGET_COS].astype(float).to_numpy()
-        # Naive inputs: current (unshifted) sin/cos features.
-        sin_current_train = train_rows["wind_dir_sin"].astype(float).to_numpy()
-        sin_current_val = val_rows["wind_dir_sin"].astype(float).to_numpy()
-        cos_current_train = train_rows["wind_dir_cos"].astype(float).to_numpy()
-        cos_current_val = val_rows["wind_dir_cos"].astype(float).to_numpy()
+        self.y_sin_train = train_rows[self.TARGET_SIN].astype(float).to_numpy()
+        self.y_sin_val = val_rows[self.TARGET_SIN].astype(float).to_numpy()
+        self.y_cos_train = train_rows[self.TARGET_COS].astype(float).to_numpy()
+        self.y_cos_val = val_rows[self.TARGET_COS].astype(float).to_numpy()
 
-        self.y_sin_train = sin_target_train
-        self.y_sin_val = sin_target_val
-        self.y_cos_train = cos_target_train
-        self.y_cos_val = cos_target_val
-        # Naive inputs: current (unshifted) sin/cos features. Keep train copies
-        # so we can impute NaN in the validation set using train statistics.
-        self.cur_sin_train = sin_current_train
-        self.cur_cos_train = cos_current_train
-        self.cur_sin_val = sin_current_val
-        self.cur_cos_val = cos_current_val
+        self.cur_sin_train = train_rows["wind_dir_sin"].astype(float).to_numpy()
+        self.cur_cos_train = train_rows["wind_dir_cos"].astype(float).to_numpy()
+        self.cur_sin_val = val_rows["wind_dir_sin"].astype(float).to_numpy()
+        self.cur_cos_val = val_rows["wind_dir_cos"].astype(float).to_numpy()
+
+        raw_ws = train_rows["wind_speed_ms"].astype(float).to_numpy()
+        ws_med = float(np.nanmedian(raw_ws)) if np.isfinite(raw_ws).any() else 1.0
+        self.sample_weight = np.clip(
+            np.where(np.isfinite(raw_ws), raw_ws, ws_med), 0.1, None
+        )
 
     def run(self) -> list[EvalResult]:
         """Train sin+cos pairs per family, score on decoded angle circular MAE."""
         from model_training.registry import register_model
 
-        # True angle 24h ahead (decoded from shifted sin/cos targets).
         true_deg = decode_wind_direction(self.y_sin_val, self.y_cos_val)
 
-        # Naive baseline: decode current direction (value 24h ago relative to target).
-        # Impute NaN using train medians (feature NaN does not imply target NaN).
         cur_sin_med = float(np.nanmedian(self.cur_sin_train))
         cur_cos_med = float(np.nanmedian(self.cur_cos_train))
         cur_sin_clean = np.where(np.isnan(self.cur_sin_val), cur_sin_med, self.cur_sin_val)
         cur_cos_clean = np.where(np.isnan(self.cur_cos_val), cur_cos_med, self.cur_cos_val)
         naive_deg = decode_wind_direction(cur_sin_clean, cur_cos_clean)
         naive_mae = float(circ_err(naive_deg, true_deg).mean())
-        naive_result = EvalResult(
-            model_name="naive (t-24h)",
-            rmse=naive_mae,
-            higher_is_better=False,
-            note=f"naive circular MAE={naive_mae:.2f}°",
-        )
-        results = [naive_result]
+        results = [
+            EvalResult(
+                model_name="naive (t-24h)",
+                rmse=naive_mae,
+                higher_is_better=False,
+                note=f"naive circular MAE={naive_mae:.2f}°",
+            )
+        ]
 
-        # Impute + standardise once (train statistics only — no leakage).
         Xtr, Xval = self._impute_train_val(self.X_train, self.X_val)
         Xtr_std = self._standardise(Xtr)
         Xval_std = self._standardise(Xval)
+        sw = self.sample_weight
 
         candidates: dict[str, tuple[object, object]] = {}
 
-        # --- Ridge pair (same family for sin and cos) ---
+        # --- RidgeCV pair ---
         try:
-            from sklearn.linear_model import Ridge  # type: ignore
-            m_sin = Ridge(alpha=1.0, random_state=42)
-            m_sin.fit(Xtr_std, self.y_sin_train)
-            m_cos = Ridge(alpha=1.0, random_state=42)
-            m_cos.fit(Xtr_std, self.y_cos_train)
+            from sklearn.linear_model import Ridge, RidgeCV  # type: ignore
+
+            alphas = np.logspace(-3, 4, 8).tolist()
+            try:
+                m_sin = RidgeCV(alphas=alphas, cv=_time_series_split(n_splits=5))
+                m_sin.fit(Xtr_std, self.y_sin_train, sample_weight=sw)
+                m_cos = RidgeCV(alphas=alphas, cv=_time_series_split(n_splits=5))
+                m_cos.fit(Xtr_std, self.y_cos_train, sample_weight=sw)
+            except Exception:
+                m_sin = Ridge(alpha=10.0, random_state=42)
+                m_sin.fit(Xtr_std, self.y_sin_train, sample_weight=sw)
+                m_cos = Ridge(alpha=10.0, random_state=42)
+                m_cos.fit(Xtr_std, self.y_cos_train, sample_weight=sw)
+
             pred_deg = decode_wind_direction(
                 m_sin.predict(Xval_std), m_cos.predict(Xval_std)
             )
@@ -169,19 +178,16 @@ class WindDirectionModel(BaseMetricModel):
         except Exception as exc:
             logging.getLogger("train_models").warning("[%s] ridge pair skipped: %s", self.metric_name, exc)
 
-        # --- Random Forest pair (same family for sin and cos) ---
+        # --- Random Forest pair ---
         try:
             from sklearn.ensemble import RandomForestRegressor  # type: ignore
-            m_sin = RandomForestRegressor(
-                n_estimators=200, max_depth=None, random_state=42
-            )
-            m_sin.fit(Xtr, self.y_sin_train)
-            m_cos = RandomForestRegressor(
-                n_estimators=200, max_depth=None, random_state=42
-            )
-            m_cos.fit(Xtr, self.y_cos_train)
+
+            m_sin = RandomForestRegressor(n_estimators=200, max_depth=12, random_state=42, n_jobs=-1)
+            m_sin.fit(Xtr_std, self.y_sin_train, sample_weight=sw)
+            m_cos = RandomForestRegressor(n_estimators=200, max_depth=12, random_state=42, n_jobs=-1)
+            m_cos.fit(Xtr_std, self.y_cos_train, sample_weight=sw)
             pred_deg = decode_wind_direction(
-                m_sin.predict(Xval), m_cos.predict(Xval)
+                m_sin.predict(Xval_std), m_cos.predict(Xval_std)
             )
             mae = float(circ_err(pred_deg, true_deg).mean())
             results.append(
@@ -203,7 +209,7 @@ class WindDirectionModel(BaseMetricModel):
 
             param_dist = {
                 "n_estimators": [100, 200, 300, 500],
-                "max_depth": [None, 10, 20, 30, 50],
+                "max_depth": [None, 10, 20, 30],
                 "min_samples_split": [2, 5, 10],
                 "min_samples_leaf": [1, 2, 4],
                 "max_features": ["sqrt", "log2", None],
@@ -216,7 +222,7 @@ class WindDirectionModel(BaseMetricModel):
                 scoring="neg_root_mean_squared_error",
                 random_state=42, n_jobs=-1, verbose=0,
             )
-            cv_sin.fit(Xtr, self.y_sin_train)
+            cv_sin.fit(Xtr_std, self.y_sin_train, sample_weight=sw)
             m_sin_tuned = cv_sin.best_estimator_
 
             base_cos = RandomForestRegressor(random_state=42)
@@ -225,11 +231,11 @@ class WindDirectionModel(BaseMetricModel):
                 scoring="neg_root_mean_squared_error",
                 random_state=42, n_jobs=-1, verbose=0,
             )
-            cv_cos.fit(Xtr, self.y_cos_train)
+            cv_cos.fit(Xtr_std, self.y_cos_train, sample_weight=sw)
             m_cos_tuned = cv_cos.best_estimator_
 
             pred_deg = decode_wind_direction(
-                m_sin_tuned.predict(Xval), m_cos_tuned.predict(Xval)
+                m_sin_tuned.predict(Xval_std), m_cos_tuned.predict(Xval_std)
             )
             mae = float(circ_err(pred_deg, true_deg).mean())
             results.append(
@@ -247,16 +253,13 @@ class WindDirectionModel(BaseMetricModel):
         # --- ExtraTrees pair ---
         try:
             from sklearn.ensemble import ExtraTreesRegressor  # type: ignore
-            m_sin = ExtraTreesRegressor(
-                n_estimators=200, max_depth=None, random_state=42
-            )
-            m_sin.fit(Xtr, self.y_sin_train)
-            m_cos = ExtraTreesRegressor(
-                n_estimators=200, max_depth=None, random_state=42
-            )
-            m_cos.fit(Xtr, self.y_cos_train)
+
+            m_sin = ExtraTreesRegressor(n_estimators=200, max_depth=12, random_state=42, n_jobs=-1)
+            m_sin.fit(Xtr_std, self.y_sin_train, sample_weight=sw)
+            m_cos = ExtraTreesRegressor(n_estimators=200, max_depth=12, random_state=42, n_jobs=-1)
+            m_cos.fit(Xtr_std, self.y_cos_train, sample_weight=sw)
             pred_deg = decode_wind_direction(
-                m_sin.predict(Xval), m_cos.predict(Xval)
+                m_sin.predict(Xval_std), m_cos.predict(Xval_std)
             )
             mae = float(circ_err(pred_deg, true_deg).mean())
             results.append(
@@ -271,23 +274,24 @@ class WindDirectionModel(BaseMetricModel):
         except Exception as exc:
             logging.getLogger("train_models").warning("[%s] extratrees pair skipped: %s", self.metric_name, exc)
 
-        # --- XGBoost pair (same family for sin and cos) ---
+        # --- XGBoost pair ---
         try:
             from xgboost import XGBRegressor  # type: ignore
+
             m_sin = XGBRegressor(
-                n_estimators=200, max_depth=6, learning_rate=0.1, random_state=42,
+                n_estimators=200, max_depth=5, learning_rate=0.05, random_state=42,
                 subsample=0.8, colsample_bytree=0.8,
-                reg_alpha=0.1, reg_lambda=1.0, n_jobs=-1
+                reg_alpha=0.1, reg_lambda=1.0, n_jobs=-1,
             )
-            m_sin.fit(Xtr, self.y_sin_train)
+            m_sin.fit(Xtr_std, self.y_sin_train, sample_weight=sw)
             m_cos = XGBRegressor(
-                n_estimators=200, max_depth=6, learning_rate=0.1, random_state=42,
+                n_estimators=200, max_depth=5, learning_rate=0.05, random_state=42,
                 subsample=0.8, colsample_bytree=0.8,
-                reg_alpha=0.1, reg_lambda=1.0, n_jobs=-1
+                reg_alpha=0.1, reg_lambda=1.0, n_jobs=-1,
             )
-            m_cos.fit(Xtr, self.y_cos_train)
+            m_cos.fit(Xtr_std, self.y_cos_train, sample_weight=sw)
             pred_deg = decode_wind_direction(
-                m_sin.predict(Xval), m_cos.predict(Xval)
+                m_sin.predict(Xval_std), m_cos.predict(Xval_std)
             )
             mae = float(circ_err(pred_deg, true_deg).mean())
             results.append(
@@ -304,7 +308,6 @@ class WindDirectionModel(BaseMetricModel):
 
         self._log_results(results)
 
-        # Select best non-naive pair by circular MAE.
         non_naive = [r for r in results if not r.model_name.startswith("naive")]
         if not non_naive:
             return results
@@ -317,8 +320,6 @@ class WindDirectionModel(BaseMetricModel):
             "family": best.model_name,
             "sin": candidates[best.model_name][0],
             "cos": candidates[best.model_name][1],
-            # Scaler / imputation state (train-only statistics) so inference can
-            # rebuild exactly the scaled inputs the sin/cos Ridge pair saw.
             "impute_med": self._impute_med,
             "x_mean": self._x_mean,
             "x_std": self._x_std,

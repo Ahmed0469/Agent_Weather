@@ -77,8 +77,12 @@ def forecast_sarimax(
             col_idx = bundle["feature_cols"].index(source_col)
             preds = preds + X_imp[:, col_idx]
 
-    return preds
+    clip_range = bundle.get("clip_range")
+    if clip_range is not None:
+        lo, hi = clip_range
+        preds = np.clip(preds, lo, hi)
 
+    return preds
 
 
 @dataclass
@@ -118,6 +122,7 @@ class BaseMetricModel:
         source_col: Optional[str] = None,
         train_frac: float = 0.8,
         predict_delta: bool = False,
+        clip_range: Optional[tuple[Optional[float], Optional[float]]] = None,
     ):
         self.df = df.reset_index(drop=True).copy()
         self.metric_name = metric_name
@@ -126,12 +131,13 @@ class BaseMetricModel:
         self.source_col = source_col or target_col
         self.train_frac = train_frac
         self.predict_delta = predict_delta and not is_classifier
+        self.clip_range = clip_range if not is_classifier else None
 
         if target_col not in self.df.columns:
             raise ValueError(f"[{metric_name}] target column '{target_col}' not in dataset")
         if self.predict_delta and self.source_col not in self.df.columns:
             raise ValueError(f"[{metric_name}] source column '{self.source_col}' required for delta prediction")
-        
+
         self.feature_cols = self._build_feature_cols(list(feature_cols))
         self._split()
 
@@ -195,16 +201,17 @@ class BaseMetricModel:
         )
 
     def _restore_target(self, y_pred: np.ndarray, baseline: Optional[np.ndarray] = None) -> np.ndarray:
-        """Convert delta predictions back to absolute scale if predict_delta is enabled."""
-        if not self.predict_delta:
-            return y_pred
-        base = self.naive_val if baseline is None else baseline
-        return y_pred + base
+        """Convert delta predictions back to absolute scale and apply physical bounds."""
+        y_pred = np.asarray(y_pred, dtype=float)
+        if self.predict_delta:
+            base = self.naive_val if baseline is None else baseline
+            y_pred = y_pred + base
+        if self.clip_range is not None:
+            lo, hi = self.clip_range
+            y_pred = np.clip(y_pred, lo, hi)
+        return y_pred
 
     def _fit_standardiser(self) -> None:
-        # Impute NaN first using train-only statistics (median per column),
-        # otherwise rolling-std/diff NaNs poison the mean/std and crash
-        # linear / DL models downstream.
         med = np.nanmedian(self.X_train, axis=0)
         med = np.where(np.isfinite(med), med, 0.0)
         self._impute_med = med
@@ -228,6 +235,7 @@ class BaseMetricModel:
         X_train = np.where(np.isfinite(X_train), X_train, np.broadcast_to(med, X_train.shape))
         X_val = np.where(np.isfinite(X_val), X_val, np.broadcast_to(med, X_val.shape))
         return X_train, X_val
+
     # ------------------------------------------------------------------ #
     # Evaluation
     # ------------------------------------------------------------------ #
@@ -291,7 +299,6 @@ class BaseMetricModel:
                 brier = float(brier_score_loss(y_true, y_prob))
             except Exception:
                 pass
-        # Naive: "is it raining now?" (source_col > 0) -> predict rain in 24h.
         naive_pred = (self.naive_val > 0).astype(int)
         naive_prob = (self.naive_val > 0).astype(float)
         naive_acc = float(np.mean(naive_pred == y_true))
@@ -320,24 +327,17 @@ class BaseMetricModel:
     # Model trainers (each returns EvalResult or None if its lib is missing)
     # ------------------------------------------------------------------ #
     def train_naive(self) -> tuple[EvalResult, None]:
-        """Baseline: the value observed 24h ago (== current observation).
-
-        For classifiers: "is it raining now?" (source_col > 0).
-        """
+        """Baseline: the value observed 24h ago (== current observation)."""
         if self.is_classifier:
             naive_pred = (self.naive_val > 0).astype(int)
             naive_prob = (self.naive_val > 0).astype(float)
             return self.eval_classifier("naive", naive_pred, naive_prob), None
         return self.eval_regressor("naive (t-24h)", self.naive_val), None
+
     def train_ridge(
         self, alphas: Optional[Sequence[float]] = None
     ) -> Optional[tuple[EvalResult, object]]:
-        """Ridge regression with cross-validated alpha selection.
-
-        Uses RidgeCV to pick the best regularisation strength from a grid of
-        alphas (default: 0.001 … 1000). Falls back to a fixed alpha=1.0 Ridge
-        if cross-validation fails for any reason.
-        """
+        """Ridge regression with cross-validated alpha selection."""
         try:
             from sklearn.linear_model import Ridge, RidgeCV  # type: ignore
             from sklearn.model_selection import TimeSeriesSplit  # type: ignore
@@ -352,7 +352,6 @@ class BaseMetricModel:
         Xtr_std = self._standardise(Xtr)
         Xval_std = self._standardise(Xval)
 
-        # Try cross-validated alpha selection first.
         try:
             model = RidgeCV(
                 alphas=list(alphas),
@@ -375,22 +374,13 @@ class BaseMetricModel:
 
         y_pred = self._restore_target(model.predict(Xval_std))
         result = self.eval_regressor("ridge", y_pred)
-        # Annotate the note with the chosen alpha for traceability.
         result.note = f"{result.note} | alpha={chosen_alpha:.6f}"
         return result, model
 
     def train_ridge_polynomial(
         self, degree: int = 2, alphas: Optional[Sequence[float]] = None
     ) -> Optional[tuple[EvalResult, object]]:
-        """Ridge regression with polynomial features + CV alpha selection.
-
-        Expands the input features with polynomial terms (degree=2 by default)
-        so the linear Ridge model can capture non-linear relationships, while
-        L2 regularisation keeps the expanded feature set from overfitting.
-
-        Returns a (EvalResult, (poly_transformer, ridge_model)) tuple so the
-        caller can re-apply the same polynomial transform at inference time.
-        """
+        """Ridge regression with polynomial features + CV alpha selection."""
         try:
             from sklearn.linear_model import Ridge, RidgeCV  # type: ignore
             from sklearn.model_selection import TimeSeriesSplit  # type: ignore
@@ -407,14 +397,10 @@ class BaseMetricModel:
 
         Xtr, Xval = self._impute_train_val(self.X_train, self.X_val)
 
-        # Expand features with polynomial terms.
         poly = PolynomialFeatures(degree=degree, include_bias=False)
         Xtr_poly = poly.fit_transform(Xtr)
         Xval_poly = poly.transform(Xval)
 
-        # Standardise the expanded features using train-only statistics
-        # (separate from the model's _standardiser which was fitted on
-        # the original, non-expanded features).
         med = np.nanmedian(Xtr_poly, axis=0)
         med = np.where(np.isfinite(med), med, 0.0)
         Xtr_clean = np.where(
@@ -449,9 +435,6 @@ class BaseMetricModel:
         y_pred = self._restore_target(model.predict(Xval_std))
         result = self.eval_regressor("ridge_poly", y_pred)
         result.note = f"{result.note} | alpha={chosen_alpha:.6f} | poly_deg={degree} | n_features={Xtr_poly.shape[1]}"
-        # Return the polynomial transformer, the fitted ridge model, and the
-        # standardisation statistics of the expanded features so inference can
-        # rebuild the exact polynomial + scaled pipeline.
         return result, {
             "poly": poly,
             "model": model,
@@ -493,15 +476,7 @@ class BaseMetricModel:
     def train_random_forest_tuned(
         self, n_iter: int = 30, cv_folds: int = 3
     ) -> Optional[tuple[EvalResult, object]]:
-        """Random Forest with RandomizedSearchCV hyperparameter tuning.
-
-        Searches over n_estimators, max_depth, min_samples_split,
-        min_samples_leaf, max_features, bootstrap (and class_weight for
-        classifiers) to find the best configuration for this metric.
-
-        Falls back to the default RandomForestRegressor/Classifier if the
-        search fails for any reason.
-        """
+        """Random Forest with RandomizedSearchCV hyperparameter tuning."""
         try:
             from sklearn.ensemble import RandomForestRegressor, RandomForestClassifier  # type: ignore
             from sklearn.model_selection import RandomizedSearchCV  # type: ignore
@@ -577,12 +552,7 @@ class BaseMetricModel:
     def train_extratrees(
         self, n_estimators: int = 200, max_depth: Optional[int] = 10
     ) -> Optional[tuple[EvalResult, object]]:
-        """ExtraTrees (extremely randomized trees) as an alternative to RF.
-
-        ExtraTrees often generalizes better than Random Forest because it
-        splits on random thresholds rather than the best threshold, which
-        reduces variance and can help on small/noisy datasets.
-        """
+        """ExtraTrees (extremely randomized trees) as an alternative to RF."""
         try:
             from sklearn.ensemble import ExtraTreesRegressor, ExtraTreesClassifier  # type: ignore
         except Exception as exc:
@@ -632,18 +602,12 @@ class BaseMetricModel:
             y_train_s = (self.y_train_fit - y_mean) / y_std
 
             def windows(X: np.ndarray, start: int) -> np.ndarray:
-                """Sequence i = rows [i-lookback+1 .. i], zero-padded at the very start."""
                 pad = np.zeros((lookback - 1, n_features))
                 Xp = np.vstack([pad, X])
                 idx = np.arange(start, len(X))[:, None] + np.arange(lookback)[None, :]
                 return Xp[idx]
 
             Xtr3 = windows(Xtr_s, 0)
-            # Validation windows need the last (lookback-1) rows as context, but
-            # they must come from immediately *before* validation (the observed
-            # history right after the 24h gap). Using the pre-gap training tail
-            # makes the first (lookback-1) validation windows jump across the
-            # gap to history that ended up to 24h too early.
             if lookback > 1:
                 val_start = int(self.val_row_indices[0])
                 ctx_start = val_start - (lookback - 1)
@@ -656,8 +620,6 @@ class BaseMetricModel:
             else:
                 Xval3 = windows(Xval_s, 0)
 
-            # Inner chronological split of TRAIN for early stopping (keeps the
-            # real validation set untouched).
             inner_start = len(Xtr3) - max(1, int(len(Xtr3) * 0.15))
             fit_end = inner_start - FORECAST_HORIZON_HOURS
             if fit_end < 1:
@@ -751,7 +713,6 @@ class BaseMetricModel:
             logger.warning("[%s] SARIMAX skipped (statsmodels unavailable): %s", self.metric_name, exc)
             return None
         try:
-            # Lagged target values are future observations when y is shifted by 24h.
             if any(order) or any(seasonal_order[:3]):
                 raise ValueError(
                     "autoregressive, differencing, and moving-average terms cannot be "
@@ -764,20 +725,16 @@ class BaseMetricModel:
                 exog=Xtr_s,
                 order=order,
                 seasonal_order=seasonal_order,
-                trend="c",  # intercept / base value; without it SARIMAX is forced through zero
+                trend="c",
                 enforce_stationarity=False,
                 enforce_invertibility=False,
             )
             res = model.fit(disp=False, maxiter=100)
 
-            # Use delta actuals when updating the rolling state if predict_delta is active
             y_val_fit = (
                 self.y_val - self.naive_val if self.predict_delta else self.y_val
             )
 
-            # Rolling forecast: predict `step` hours, then feed the actuals back
-            # into the state (no refit) so the forecast never drifts from one
-            # fixed state across the whole validation block.
             preds = []
             for i in range(0, len(y_val_fit), step):
                 xb, yb = Xval_s[i:i + step], y_val_fit[i:i + step]
@@ -794,6 +751,7 @@ class BaseMetricModel:
                 "feature_cols": self.feature_cols,
                 "predict_delta": self.predict_delta,
                 "source_col": self.source_col,
+                "clip_range": self.clip_range,
             }
             return self.eval_regressor("sarimax", y_pred), model_bundle
         except Exception as exc:
@@ -819,7 +777,6 @@ class BaseMetricModel:
                 else:
                     results.append(r)
         else:
-            # train_naive now returns (EvalResult, None)
             results = [naive_result[0]]
 
         extra = self._train_extra_models()
@@ -859,9 +816,6 @@ class BaseMetricModel:
     ) -> None:
         from model_training.registry import register_model
 
-        # Persist the training-time imputation + standardisation state with the
-        # model so inference can rebuild exactly the scaled inputs the model
-        # was trained on (impute_med / x_mean / x_std are train-only stats).
         scaler_state = {
             "impute_med": self._impute_med,
             "x_mean": self._x_mean,
@@ -869,6 +823,7 @@ class BaseMetricModel:
             "feature_cols": self.feature_cols,
             "predict_delta": self.predict_delta,
             "source_col": self.source_col,
+            "clip_range": self.clip_range,
         }
         extra_metrics = {}
         if (

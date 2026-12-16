@@ -3,21 +3,18 @@ Precipitation forecasting models.
 
 Two separate models, as required by the project brief:
   1. PrecipitationMMModel  — regressor for precipitation amount (mm) in the
-     next 24h. Precipitation is mostly zeros, so its distribution is logged
-     during EDA.
-  2. RainProbabilityModel  — classifier for any rain during the next 24 hours.
-
-Shared features (common + metric-specific):
-  precip_mm, rain_prob_pct, precip_roll_sum_6h/24h, humidity_pct,
-  humidity_diff_3h, temp_c, temp_diff_3h, wind_speed_ms, wind_dir_sin/cos
+     next 24h (clipped >= 0, with a Tweedie-loss XGBoost candidate for
+     zero-inflated rainfall).
+  2. RainProbabilityModel  — classifier for any rain during the next 24 hours
+     (includes a probability-calibrated Random Forest candidate for Brier score).
 """
 
 from __future__ import annotations
 
 import logging
+from typing import Optional, Sequence
 
 import numpy as np
-from typing import Optional, Sequence
 
 from .base_metric import (
     FORECAST_HORIZON_HOURS,
@@ -34,8 +31,10 @@ PRECIP_FEATURES = [
     "precip_roll_sum_24h",
     "humidity_pct",
     "humidity_diff_3h",
+    "humidity_roll_mean_6h",
     "temp_c",
     "temp_diff_3h",
+    "temp_humidity_index",
     "wind_speed_ms",
     "wind_dir_sin",
     "wind_dir_cos",
@@ -55,6 +54,7 @@ class PrecipitationMMModel(BaseMetricModel):
             feature_cols=PRECIP_FEATURES,
             metric_name="precipitation_mm",
             source_col=self.SOURCE_COL,
+            clip_range=(0.0, None),
         )
         self._log_precip_eda()
 
@@ -65,13 +65,52 @@ class PrecipitationMMModel(BaseMetricModel):
         zeros = int((series.fillna(0) == 0).sum())
         logger.info(
             "PRECIP EDA: rows=%d zero-mm=%.1f%% mean=%.3f max=%.2f",
-            total, 100.0 * zeros / max(total, 1), float(series.mean(skipna=True)),
+            total,
+            100.0 * zeros / max(total, 1),
+            float(series.mean(skipna=True)),
             float(series.max(skipna=True)) if series.notna().any() else np.nan,
         )
 
+    def _train_xgboost_tweedie(self):
+        """XGBoost with Tweedie loss suited for zero-inflated rainfall."""
+        try:
+            from xgboost import XGBRegressor  # type: ignore
+        except Exception as exc:
+            logger.warning("[precipitation_mm] XGBoost Tweedie skipped: %s", exc)
+            return None
+
+        Xtr, Xval = self._impute_train_val(self.X_train, self.X_val)
+        y_tr = np.clip(self.y_train_fit, 0.0, None)
+        model = XGBRegressor(
+            objective="reg:tweedie",
+            tweedie_variance_power=1.5,
+            n_estimators=300,
+            max_depth=5,
+            learning_rate=0.05,
+            subsample=0.8,
+            colsample_bytree=0.8,
+            reg_alpha=0.5,
+            reg_lambda=2.0,
+            random_state=42,
+            n_jobs=-1,
+        )
+        model.fit(Xtr, y_tr)
+        y_pred = self._restore_target(model.predict(Xval))
+        return self.eval_regressor("xgboost_tweedie", y_pred), model
+
     def _train_extra_models(self):
         results = []
-        for trainer in (self.train_ridge, self.train_ridge_polynomial, self.train_random_forest, self.train_random_forest_tuned, self.train_extratrees, self.train_xgboost, self.train_lstm, self.train_sarimax):
+        for trainer in (
+            self.train_ridge,
+            self.train_ridge_polynomial,
+            self.train_random_forest,
+            self.train_random_forest_tuned,
+            self.train_extratrees,
+            self.train_xgboost,
+            self._train_xgboost_tweedie,
+            self.train_lstm,
+            self.train_sarimax,
+        ):
             result = trainer()
             if result is not None:
                 results.append(result)
@@ -79,16 +118,10 @@ class PrecipitationMMModel(BaseMetricModel):
 
 
 class RainProbabilityModel(BaseMetricModel):
-    """
-    Classifier for "rain in the next 24h".
-
-    Target: whether any hourly precipitation occurs in the next 24 hours.
-    Built in train_models as target_rain_binary.
-    Uses the same features as the mm regressor.
-    """
+    """Classifier for 'rain in the next 24h'."""
 
     TARGET_COL = "target_rain_binary"
-    SOURCE_COL = "precip_mm"  # naive baseline = whether it is raining now
+    SOURCE_COL = "precip_mm"
 
     def __init__(self, df):
         super().__init__(
@@ -99,7 +132,6 @@ class RainProbabilityModel(BaseMetricModel):
             is_classifier=True,
             source_col=self.SOURCE_COL,
         )
-        # Binary target stored as nullable Int64 in the dataframe; coerce here.
         self.y_train = self.y_train.astype(int)
         self.y_val = self.y_val.astype(int)
         self._log_rain_eda()
@@ -109,56 +141,57 @@ class RainProbabilityModel(BaseMetricModel):
         total = len(self.y_train) + len(self.y_val)
         logger.info(
             "RAIN EDA: train+val rows=%d positive-rain-24h=%.1f%%",
-            total, 100.0 * pos / max(total, 1),
+            total,
+            100.0 * pos / max(total, 1),
         )
 
     def _train_extra_models(self):
         results = []
-        # Random Forest classifier (specified model family).
-        result = self.train_random_forest(n_estimators=300, max_depth=12)
-        if result is not None:
-            results.append(result)
-        # Random Forest with tuned hyperparameters.
-        result = self.train_random_forest_tuned(n_iter=20)
-        if result is not None:
-            results.append(result)
-        # ExtraTrees classifier.
-        result = self.train_extratrees(n_estimators=300, max_depth=12)
-        if result is not None:
-            results.append(result)
-        # XGBoost classifier.
-        result = self.train_xgboost(n_estimators=300, max_depth=6, learning_rate=0.1)
-        if result is not None:
-            results.append(result)
-        # Logistic regression classifier (replaces RidgeClassifier, which has no
-        # predict_proba and therefore no ROC-AUC — it was being compared
-        # unfairly on accuracy against ROC-AUC models).
-        result = self._train_logistic_regression()
-        if result is not None:
-            results.append(result)
-        # LSTM classifier.
-        result = self._train_lstm_classifier()
-        if result is not None:
-            results.append(result)
+        for trainer in (
+            lambda: self.train_random_forest(n_estimators=300, max_depth=12),
+            lambda: self.train_random_forest_tuned(n_iter=20),
+            self._train_calibrated_rf,
+            lambda: self.train_extratrees(n_estimators=300, max_depth=12),
+            lambda: self.train_xgboost(n_estimators=300, max_depth=6, learning_rate=0.1),
+            self._train_logistic_regression,
+            self._train_lstm_classifier,
+        ):
+            result = trainer()
+            if result is not None:
+                results.append(result)
         return results
 
-    # ------------------------------------------------------------------ #
-    # Classifier-specific trainers (Ridge + LSTM)                        #
-    # ------------------------------------------------------------------ #
+    def _train_calibrated_rf(self) -> Optional[tuple]:
+        """Sigmoid-calibrated Random Forest (without balanced class weights) for Brier score."""
+        try:
+            from sklearn.calibration import CalibratedClassifierCV  # type: ignore
+            from sklearn.ensemble import RandomForestClassifier  # type: ignore
+        except Exception as exc:
+            logger.warning("[rain_probability] Calibrated RF skipped: %s", exc)
+            return None
+
+        try:
+            Xtr, Xval = self._impute_train_val(self.X_train, self.X_val)
+            base = RandomForestClassifier(
+                n_estimators=300, max_depth=12, min_samples_leaf=4, random_state=42, n_jobs=-1
+            )
+            model = CalibratedClassifierCV(
+                estimator=base,
+                method="sigmoid",
+                cv=_time_series_split(n_splits=3),
+            )
+            model.fit(Xtr, self.y_train)
+            y_pred = model.predict(Xval)
+            y_prob = model.predict_proba(Xval)[:, 1]
+            return self.eval_classifier("rf_calibrated", y_pred, y_prob), model
+        except Exception as exc:
+            logger.warning("[rain_probability] Calibrated RF failed: %s", exc)
+            return None
+
     def _train_logistic_regression(
         self, Cs: Optional[Sequence[float]] = None
     ) -> Optional[tuple]:
-        """Logistic regression with cross-validated regularisation.
-
-        Unlike RidgeClassifier, LogisticRegression exposes ``predict_proba``,
-        so ROC-AUC can be computed and the rain model is compared fairly
-        against the other probabilistic classifiers. Inputs are standardised
-        with train-only statistics (the scaler state is saved with the model
-        at registration time).
-
-        Uses LogisticRegressionCV to pick the best inverse-regularisation
-        strength C from a grid. Falls back to a fixed C=1.0 if CV fails.
-        """
+        """Logistic regression with cross-validated regularisation."""
         try:
             from sklearn.linear_model import LogisticRegression, LogisticRegressionCV  # type: ignore
         except Exception as exc:
@@ -175,7 +208,6 @@ class RainProbabilityModel(BaseMetricModel):
         Xtr_std = self._standardise(Xtr)
         Xval_std = self._standardise(Xval)
 
-        # Try cross-validated C selection first (ranked on ROC-AUC).
         try:
             model = LogisticRegressionCV(
                 Cs=list(Cs),
@@ -188,7 +220,8 @@ class RainProbabilityModel(BaseMetricModel):
             chosen_c = float(model.C_)
             logger.info(
                 "[rain_probability] LogisticRegressionCV selected C=%.6f (from %d candidates)",
-                chosen_c, len(Cs),
+                chosen_c,
+                len(Cs),
             )
         except Exception as cv_exc:
             logger.warning(
@@ -230,11 +263,6 @@ class RainProbabilityModel(BaseMetricModel):
                 return Xp[idx]
 
             Xtr3 = windows(Xtr_std, 0)
-            # Validation windows need the last (lookback-1) rows as context, but
-            # they must come from immediately *before* validation (observed
-            # history right after the 24h gap). Using the pre-gap training tail
-            # makes the first (lookback-1) validation windows jump across the
-            # gap to history that ended up to 24h too early.
             if lookback > 1:
                 val_start = int(self.val_row_indices[0])
                 ctx_start = val_start - (lookback - 1)
@@ -243,11 +271,7 @@ class RainProbabilityModel(BaseMetricModel):
                     .astype(float)
                     .to_numpy()
                 )
-                Xval3 = (
-                    windows(np.vstack([ctx_std, Xval_std]), lookback - 1)[
-                        : len(Xval_std)
-                    ]
-                )
+                Xval3 = windows(np.vstack([ctx_std, Xval_std]), lookback - 1)[: len(Xval_std)]
             else:
                 Xval3 = windows(Xval_std, 0)
 
