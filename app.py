@@ -284,47 +284,120 @@ st.markdown(
         color: #8E8E98;
     }
 
-    /* Stateful Pill Navigation Styling (Replaces st.tabs to prevent tab reset on rerun) */
-    [data-testid="stRadio"] > div[role="radiogroup"] {
-        display: flex;
-        flex-wrap: nowrap;
-        overflow-x: auto;
-        -webkit-overflow-scrolling: touch;
-        gap: 8px;
-        background-color: #141417;
-        padding: 6px;
-        border-radius: 16px;
-        border: 1px solid #242429;
-        scrollbar-width: none;
+        /* Clickable Attention Callout Button Above Alert Tab */
+    [data-testid="stElementContainer"]:has(button[data-testid="stBaseButton-primary"]),
+    div[data-testid="stButton"]:has(button[data-testid="stBaseButton-primary"]),
+    div[data-testid="stButton"]:has(button[kind="primary"]) {
+        width: 100% !important;
+        display: flex !important;
+        justify-content: center !important;
+        align-items: center !important;
+        margin: 0.45rem auto 0.35rem auto !important;
     }
-    [data-testid="stRadio"] > div[role="radiogroup"]::-webkit-scrollbar {
-        display: none;
-    }
-    [data-testid="stRadio"] > div[role="radiogroup"] > label {
-        border-radius: 12px;
-        padding: 8px 16px;
-        margin: 0 !important;
-        color: #A1A1AA !important;
-        font-weight: 600;
-        white-space: nowrap;
-        cursor: pointer;
-        transition: background-color 0.18s ease, color 0.18s ease;
-    }
-    [data-testid="stRadio"] > div[role="radiogroup"] > label:hover {
-        color: #F4F4F6 !important;
-        background-color: #202027;
-    }
-    [data-testid="stRadio"] > div[role="radiogroup"] > label > div:first-child {
-        display: none !important;
-    }
-    [data-testid="stRadio"] > div[role="radiogroup"] > label[data-checked="true"],
-    [data-testid="stRadio"] > div[role="radiogroup"] > label:has(input:checked) {
-        background-color: #BBD7EC !important;
-        color: #0B0B0D !important;
-    }
-    [data-testid="stRadio"] > div[role="radiogroup"] > label:has(input:checked) p {
-        color: #0B0B0D !important;
+    button[data-testid="stBaseButton-primary"],
+    button[kind="primary"] {
+        background: rgba(239, 68, 68, 0.16) !important;
+        border: 1px solid rgba(239, 68, 68, 0.6) !important;
+        color: #FCA5A5 !important;
+        font-size: 0.85rem !important;
         font-weight: 700 !important;
+        padding: 0.42rem 1.15rem !important;
+        border-radius: 999px !important;
+        box-shadow: 0 4px 16px rgba(239, 68, 68, 0.22) !important;
+        transition: all 0.2s ease !important;
+        width: auto !important;
+        min-height: unset !important;
+        margin: 0 auto !important;
+    }
+    button[data-testid="stBaseButton-primary"]:hover,
+    button[kind="primary"]:hover {
+        background: rgba(239, 68, 68, 0.28) !important;
+        border-color: #EF4444 !important;
+        color: #FFFFFF !important;
+        transform: translateY(-1px);
+    }
+    button[data-testid="stBaseButton-primary"] p,
+    button[kind="primary"] p {
+        color: inherit !important;
+        font-weight: 700 !important;
+        margin: 0 !important;
+    }
+    @media (max-width: 640px) {
+        button[data-testid="stBaseButton-primary"],
+        button[kind="primary"] {
+            font-size: 0.78rem !important;
+            padding: 0.38rem 0.85rem !important;
+        }
+    }
+        /* Responsive Drift KPI Grid (Prevents text truncation across devices) */
+    .drift-kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+        gap: 12px;
+        margin-bottom: 1.1rem;
+    }
+    .drift-kpi-card {
+        background: #18181B;
+        border: 1px solid #26262B;
+        border-radius: 16px;
+        padding: 14px 16px;
+        min-width: 0;
+    }
+    .drift-kpi-label {
+        font-size: 0.8rem;
+        color: #A1A1AA;
+        font-weight: 600;
+        margin-bottom: 4px;
+    }
+    .drift-kpi-val {
+        font-size: clamp(1.15rem, 2vw, 1.55rem);
+        font-weight: 700;
+        color: #F4F4F6;
+        line-height: 1.25;
+        word-break: break-word;
+    }
+    .drift-kpi-sub {
+        display: inline-block;
+        margin-top: 6px;
+        font-size: 0.76rem;
+        font-weight: 600;
+        color: #BBD7EC;
+        background: #23232A;
+        border: 1px solid #30303A;
+        padding: 2px 9px;
+        border-radius: 999px;
+    }
+
+        /* Clickable Attention Callout Button Above Alert Tab */
+    div[data-testid="stButton"]:has(button[kind="primary"]) {
+        display: flex;
+        justify-content: center;
+        margin: 0.55rem 0 0.35rem 0;
+    }
+    div[data-testid="stButton"] > button[kind="primary"] {
+        background: rgba(239, 68, 68, 0.16) !important;
+        border: 1px solid rgba(239, 68, 68, 0.6) !important;
+        color: #FCA5A5 !important;
+        font-size: 0.85rem !important;
+        font-weight: 700 !important;
+        padding: 0.42rem 1.1rem !important;
+        border-radius: 999px !important;
+        box-shadow: 0 4px 16px rgba(239, 68, 68, 0.22) !important;
+        transition: all 0.2s ease !important;
+        width: auto !important;
+        min-height: unset !important;
+    }
+    div[data-testid="stButton"] > button[kind="primary"]:hover {
+        background: rgba(239, 68, 68, 0.28) !important;
+        border-color: #EF4444 !important;
+        color: #FFFFFF !important;
+        transform: translateY(-1px);
+    }
+    @media (max-width: 640px) {
+        div[data-testid="stButton"] > button[kind="primary"] {
+            font-size: 0.78rem !important;
+            padding: 0.38rem 0.85rem !important;
+        }
     }
 
     /* Responsive Breakpoints (Tablet & Mobile) */
@@ -1109,7 +1182,7 @@ def compute_shap_for_metric(metric: str, _features_sample: pd.DataFrame) -> tupl
 def render_live_countdown_banner(last_hourly_str: str, last_daily_str: str):
     html = f"""
     <style>
-      @import url('https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;600;700;800&display=swap');
+      @import url('https://googleapis.com');
       * {{ box-sizing: border-box; }}
       body {{ margin: 0; padding: 0; background: transparent; overflow: hidden; }}
       .timer-wrap {{
@@ -1131,11 +1204,11 @@ def render_live_countdown_banner(last_hourly_str: str, last_daily_str: str):
         min-width: 0;
       }}
       .timer-title {{
-        font-size: 11px;
-        color: #A1A1AA;
+        font-size: 11.5px;
+        color: #E4E4E7;
         text-transform: uppercase;
-        letter-spacing: 0.05em;
-        font-weight: 600;
+        letter-spacing: 0.04em;
+        font-weight: 700;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -1143,7 +1216,7 @@ def render_live_countdown_banner(last_hourly_str: str, last_daily_str: str):
       .timer-digits {{
         font-family: 'Source Sans 3', 'Source Sans', 'Segoe UI', system-ui, sans-serif;
         font-variant-numeric: tabular-nums;
-        font-size: 23px;
+        font-size: 22px;
         font-weight: 800;
         color: #BBD7EC;
         margin: 2px 0;
@@ -1151,7 +1224,7 @@ def render_live_countdown_banner(last_hourly_str: str, last_daily_str: str):
       }}
       .timer-sub {{
         font-size: 11.5px;
-        color: #8E8E98;
+        color: #9CA3AF;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -1175,17 +1248,17 @@ def render_live_countdown_banner(last_hourly_str: str, last_daily_str: str):
     <div class="timer-wrap">
       <div class="timer-card">
         <div style="min-width:0; flex:1;">
-          <div class="timer-title">⚡ Next Hourly (:50 PKT)</div>
-          <div id="hourly-timer" class="timer-digits">--:--:--</div>
-          <div class="timer-sub">Last: <span style="color:#E4E4E7;">{last_hourly_str}</span></div>
+          <div class="timer-title">⚡ Hourly LangGraph Agents Pipeline Run (Every Hour 50th Min)</div>
+          <div id="hourly-timer" class="timer-digits">--h --m --s</div>
+          <div class="timer-sub">Runs the hourly LangGraph Agentic Pipeline · Last: <span style="color:#E4E4E7;">{last_hourly_str}</span></div>
         </div>
         <div class="timer-ico">🛰️</div>
       </div>
       <div class="timer-card">
         <div style="min-width:0; flex:1;">
-          <div class="timer-title">🗓️ Next Daily (07:20 AM PKT)</div>
-          <div id="daily-timer" class="timer-digits">--:--:--</div>
-          <div class="timer-sub">Last: <span style="color:#E4E4E7;">{last_daily_str}</span></div>
+          <div class="timer-title">🗓️ Daily Training and Weather Report Run (07:20 AM PKT)</div>
+          <div id="daily-timer" class="timer-digits">--h --m --s</div>
+          <div class="timer-sub">Publishes 24h news bulletin & performs the daily training · Last: <span style="color:#E4E4E7;">{last_daily_str}</span></div>
         </div>
         <div class="timer-ico">🧠</div>
       </div>
@@ -1227,7 +1300,8 @@ def render_live_countdown_banner(last_hourly_str: str, last_daily_str: str):
       setInterval(updateTimers, 1000);
     </script>
     """
-    components.html(html, height=108)
+    components.html(html, height=112)
+
 
 # --------------------------------------------------------------------------- #
 # Interactive Node-Graph Renderer for System Modules Tab
@@ -1427,16 +1501,52 @@ last_daily_str = (
 
 render_live_countdown_banner(last_hourly_str, last_daily_str)
 
+global_fc_dict = {}
+if not ledger_df.empty:
+    _latest_fc_row = ledger_df.iloc[-1]
+    global_fc_dict = {
+        m: float(_latest_fc_row[m])
+        for m in MODEL_NAMES
+        if m in _latest_fc_row and pd.notna(_latest_fc_row[m])
+    }
+global_active_alerts = run_alert_agent(global_fc_dict) if global_fc_dict else []
+n_alerts = len(global_active_alerts)
+
 # --------------------------------------------------------------------------- #
 # Navigation Tabs
 # --------------------------------------------------------------------------- #
+alert_tab_label = (
+    f"🚨 Agent Activity & Thresholds · {n_alerts} Active Alert{'s' if n_alerts != 1 else ''}"
+    if n_alerts > 0
+    else "🚨 Agent Activity & Thresholds"
+)
+
 NAV_TABS = [
     "🌦️ Today's 24h Overview & Report",
     "🕸️ System Modules Graph",
-    "🚨 Agent Activity & Thresholds",
+    alert_tab_label,
     "📊 EDA & SHAP Explainability",
     "📉 Drift & Model Health",
 ]
+
+# Keep active_nav_tab valid if alert count changes between reruns
+if st.session_state.get("active_nav_tab") not in NAV_TABS:
+    if str(st.session_state.get("active_nav_tab", "")).startswith("🚨 Agent Activity & Thresholds"):
+        st.session_state["active_nav_tab"] = alert_tab_label
+    else:
+        st.session_state["active_nav_tab"] = NAV_TABS[0]
+
+# Show clickable alert pill when alerts exist and user isn't already on that tab
+if n_alerts > 0 and st.session_state.get("active_nav_tab") != alert_tab_label:
+    alert_word = "Alert" if n_alerts == 1 else "Alerts"
+    if st.button(
+        f"🔴 {n_alerts} Active {alert_word} Triggered — Open Agent Activity & Thresholds Tab or Click Here →",
+        type="primary",
+        key="jump_to_alerts_btn",
+    ):
+        st.session_state["active_nav_tab"] = alert_tab_label
+        st.rerun()
+
 active_tab = st.radio(
     "Navigation",
     options=NAV_TABS,
@@ -1444,7 +1554,6 @@ active_tab = st.radio(
     label_visibility="collapsed",
     key="active_nav_tab",
 )
-
 # =========================================================================== #
 # TAB 1: REFERENCE-STYLE BENTO DASHBOARD & EDITORIAL REPORT
 # =========================================================================== #
@@ -1454,17 +1563,30 @@ if active_tab == NAV_TABS[0]:
     else:
         # Fetch all 24 hours together from next hour up to the 24th hour from current PKT hour
         now_naive = now_pkt.tz_localize(None)
-        next_hour_dt = now_naive.floor("h") + pd.Timedelta(hours=1)
-        end_24h_dt = now_naive.floor("h") + pd.Timedelta(hours=24)
+        current_hour_dt = now_naive.floor("h")
+        end_24h_dt = current_hour_dt + pd.Timedelta(hours=24)
 
         hourly_24_df = (
-            ledger_df[(ledger_df["time"] >= next_hour_dt) & (ledger_df["time"] <= end_24h_dt)]
+            ledger_df[(ledger_df["time"] >= current_hour_dt) & (ledger_df["time"] <= end_24h_dt)]
             .sort_values("time")
             .head(24)
             .reset_index(drop=True)
         )
+
         if hourly_24_df.empty:
-            hourly_24_df = ledger_df.tail(24).sort_values("time").reset_index(drop=True)
+            st.warning(
+                "No upcoming forecast hours found in `forecast_ledger` yet. "
+                "Trigger an hourly inference run or wait for the next `:50` schedule."
+            )
+            st.stop()
+
+        if len(hourly_24_df) < 24:
+            st.info(
+                f"ℹ️ Showing **{len(hourly_24_df)} of 24** upcoming forecast hours "
+                f"({hourly_24_df['time'].iloc[0].strftime('%I:%M %p')} – "
+                f"{hourly_24_df['time'].iloc[-1].strftime('%b %d, %I:%M %p PKT')}). "
+                "The full 24-hour horizon populates automatically as hourly `:50` runs accumulate."
+            )
 
         latest_fc = hourly_24_df.iloc[-1]
         pm25_val = float(latest_fc.get("pm2_5", np.nan))
@@ -1950,15 +2072,61 @@ elif active_tab == NAV_TABS[4]:
         st.info("No drift detection runs logged in drift_log yet.")
     else:
         latest_run = drift_df.iloc[0]
-        d1, d2, d3, d4 = st.columns(4)
-        d1.metric("Last Drift Check", pd.Timestamp(latest_run["time"]).strftime("%b %d · %I:%M %p"))
-        d2.metric("Drifted Feature Groups", int(latest_run.get("feature_drift_count", 0)))
-        d3.metric("Drifted Models", int(latest_run.get("model_drift_count", 0)))
-        d4.metric("Retrain Triggered", str(latest_run.get("trigger_retrain", "False")))
+
+        def _is_truthy(val: Any) -> bool:
+            return str(val).strip().lower() in {"true", "1", "yes"}
+
+        latest_triggered = _is_truthy(latest_run.get("trigger_retrain", False))
+        in_cooldown = _is_truthy(latest_run.get("in_cooldown", False))
+
+        # Check historical runs for the most recent triggered retrain
+        past_triggers = drift_df[drift_df["trigger_retrain"].apply(_is_truthy)]
+        if latest_triggered:
+            retrain_display = "Yes (Current Run)"
+            retrain_delta = "Active Trigger"
+        elif not past_triggers.empty:
+            last_trig_ts = pd.Timestamp(past_triggers.iloc[0]["time"]).strftime("%b %d · %I:%M %p")
+            retrain_display = f"Last: {last_trig_ts}"
+            retrain_delta = "In 24h Cooldown" if in_cooldown else "No on latest run"
+        else:
+            retrain_display = "Never Triggered"
+            retrain_delta = None
+
+        last_check_str = pd.Timestamp(latest_run["time"]).strftime("%b %d · %I:%M %p")
+        feat_drift_cnt = int(latest_run.get("feature_drift_count", 0))
+        model_drift_cnt = int(latest_run.get("model_drift_count", 0))
+        sub_badge_html = f'<div class="drift-kpi-sub">{retrain_delta}</div>' if retrain_delta else ""
+
+        st.markdown(
+            f"""
+            <div class="drift-kpi-grid">
+              <div class="drift-kpi-card">
+                <div class="drift-kpi-label">Last Drift Check</div>
+                <div class="drift-kpi-val">{last_check_str}</div>
+              </div>
+              <div class="drift-kpi-card">
+                <div class="drift-kpi-label">Drifted Feature Groups</div>
+                <div class="drift-kpi-val">{feat_drift_cnt}</div>
+              </div>
+              <div class="drift-kpi-card">
+                <div class="drift-kpi-label">Drifted Models</div>
+                <div class="drift-kpi-val">{model_drift_cnt}</div>
+              </div>
+              <div class="drift-kpi-card">
+                <div class="drift-kpi-label">Retrain Status</div>
+                <div class="drift-kpi-val">{retrain_display}</div>
+                {sub_badge_html}
+              </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
         try:
             parsed_results = pd.DataFrame(json.loads(latest_run["results"]))
         except Exception:
             parsed_results = pd.DataFrame()
+
         if not parsed_results.empty:
             col_d1, col_d2 = st.columns(2, gap="large")
             with col_d1:
@@ -1989,9 +2157,9 @@ elif active_tab == NAV_TABS[4]:
                 else:
                     st.info("Not enough matured 24h forecast pairs yet (requires >= 12 aligned hours).")
 
-        with st.expander("Historical Drift Run Log"):
-            st.dataframe(
-                drift_df[["time", "run_id", "feature_drift_count", "model_drift_count", "trigger_retrain", "in_cooldown"]],
-                use_container_width=True,
-                hide_index=True,
-            )
+        st.markdown("<h4 style='margin: 1.2rem 0 0.6rem 0;'>📜 Historical Drift Run Log</h4>", unsafe_allow_html=True)
+        st.dataframe(
+            drift_df[["time", "run_id", "feature_drift_count", "model_drift_count", "trigger_retrain", "in_cooldown"]],
+            use_container_width=True,
+            hide_index=True,
+        )
