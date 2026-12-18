@@ -1177,7 +1177,7 @@ def compute_shap_for_metric(metric: str, _features_sample: pd.DataFrame) -> tupl
         return None, f"Could not compute SHAP for '{MODEL_NAMES.get(metric, metric)}': {exc}" 
 
 # --------------------------------------------------------------------------- #
-# Live Countdown Widget (:50 Hourly & 07:20 AM PKT Daily)
+# Live Countdown Widget (:20 Hourly & 07:50 AM PKT Daily)
 # --------------------------------------------------------------------------- #
 def render_live_countdown_banner(last_hourly_str: str, last_daily_str: str):
     html = f"""
@@ -1248,7 +1248,7 @@ def render_live_countdown_banner(last_hourly_str: str, last_daily_str: str):
     <div class="timer-wrap">
       <div class="timer-card">
         <div style="min-width:0; flex:1;">
-          <div class="timer-title">⚡ Hourly LangGraph Agents Pipeline Run (Every Hour 50th Min)</div>
+          <div class="timer-title">⚡ Hourly LangGraph Agents Pipeline Run (Every Hour 20th Min)</div>
           <div id="hourly-timer" class="timer-digits">--h --m --s</div>
           <div class="timer-sub">Runs the hourly LangGraph Agentic Pipeline · Last: <span style="color:#E4E4E7;">{last_hourly_str}</span></div>
         </div>
@@ -1256,7 +1256,7 @@ def render_live_countdown_banner(last_hourly_str: str, last_daily_str: str):
       </div>
       <div class="timer-card">
         <div style="min-width:0; flex:1;">
-          <div class="timer-title">🗓️ Daily Training and Weather Report Run (07:20 AM PKT)</div>
+          <div class="timer-title">🗓️ Daily Training and Weather Report Run (07:50 AM PKT)</div>
           <div id="daily-timer" class="timer-digits">--h --m --s</div>
           <div class="timer-sub">Publishes 24h news bulletin & performs the daily training · Last: <span style="color:#E4E4E7;">{last_daily_str}</span></div>
         </div>
@@ -1269,17 +1269,17 @@ def render_live_countdown_banner(last_hourly_str: str, last_daily_str: str):
         const utcMs = now.getTime() + (now.getTimezoneOffset() * 60000);
         const pktNow = new Date(utcMs + (5 * 3600000));
 
-        // Next 50th minute of the hour in PKT
+        // Next 20th minute of the hour in PKT
         const nextHourly = new Date(pktNow);
-        nextHourly.setMinutes(50, 0, 0);
+        nextHourly.setMinutes(20, 0, 0);
         if (pktNow >= nextHourly) {{
           nextHourly.setHours(nextHourly.getHours() + 1);
         }}
         const diffH = Math.max(0, nextHourly - pktNow);
 
-        // Next 07:20 AM PKT daily run
+        // Next 07:50 AM PKT daily run
         const nextDaily = new Date(pktNow);
-        nextDaily.setHours(7, 20, 0, 0);
+        nextDaily.setHours(7, 50, 0, 0);
         if (pktNow >= nextDaily) {{
           nextDaily.setDate(nextDaily.getDate() + 1);
         }}
@@ -1329,7 +1329,7 @@ def render_node_graph_ui(
     rep_sub = (
         f"{latest_rep.get('report_type')} ({latest_rep.get('report_source')})"
         if latest_rep is not None
-        else "Daily 7:20 AM / On Alert"
+        else "Daily 7:50 AM / On Alert"
     )
     drift_triggered = latest_drift is not None and str(latest_drift.get("trigger_retrain")) == "True"
     drift_sub = (
@@ -1383,7 +1383,7 @@ def render_node_graph_ui(
         <g transform="translate(10, 35)">
           <rect width="195" height="110" rx="18" fill="#18181B" stroke="#38BDF8" stroke-width="1.8"/>
           <circle cx="175" cy="20" r="5" fill="#10B981"/>
-          <text x="16" y="28" fill="#BBD7EC" font-size="11" font-weight="700">NODE 1 · :50 HOURLY</text>
+          <text x="16" y="28" fill="#BBD7EC" font-size="11" font-weight="700">NODE 1 · :20 HOURLY</text>
           <text x="16" y="52" fill="#F4F4F6" font-size="15" font-weight="700">Feature Ingestion</text>
           <text x="16" y="73" fill="#9CA3AF" font-size="11">Open-Meteo + OpenAQ</text>
           <text x="16" y="94" fill="#38BDF8" font-size="11" font-weight="600">{ingest_sub}</text>
@@ -1431,7 +1431,7 @@ def render_node_graph_ui(
         <!-- NODE 6: RETRAINING -->
         <g transform="translate(1020, 35)">
           <rect width="165" height="110" rx="18" fill="#18181B" stroke="#A78BFA" stroke-width="1.8"/>
-          <text x="14" y="28" fill="#C4B5FD" font-size="10" font-weight="700">NODE 6 · 07:20 AM</text>
+          <text x="14" y="28" fill="#C4B5FD" font-size="10" font-weight="700">NODE 6 · 07:50 AM</text>
           <text x="14" y="52" fill="#F4F4F6" font-size="14" font-weight="700">Model Training</text>
           <text x="14" y="73" fill="#9CA3AF" font-size="11">Champion/Challenger</text>
           <text x="14" y="94" fill="#C4B5FD" font-size="10" font-weight="600">{retrain_sub}</text>
@@ -1496,7 +1496,7 @@ daily_reports = (
 last_daily_str = (
     pd.Timestamp(daily_reports["time"].iloc[-1]).strftime("%b %d, %I:%M %p PKT")
     if not daily_reports.empty
-    else "Pending 07:20 AM run"
+    else "Pending 07:50 AM run"
 )
 
 render_live_countdown_banner(last_hourly_str, last_daily_str)
@@ -1576,16 +1576,33 @@ if active_tab == NAV_TABS[0]:
         if hourly_24_df.empty:
             st.warning(
                 "No upcoming forecast hours found in `forecast_ledger` yet. "
-                "Trigger an hourly inference run or wait for the next `:50` schedule."
+                "Trigger an hourly inference run or wait for the next `:20` schedule."
             )
             st.stop()
 
         if len(hourly_24_df) < 24:
+            expected_hours = pd.date_range(
+                start=current_hour_dt + pd.Timedelta(hours=1),
+                end=end_24h_dt,
+                freq="1h",
+            )
+            present_hours = pd.DatetimeIndex(
+                pd.to_datetime(hourly_24_df["time"]).dt.floor("h")
+            )
+            missing_hours = expected_hours.difference(present_hours)
+            missing_str = ", ".join(
+                ts.strftime("%b %d, %I:%M %p PKT") for ts in missing_hours
+            )
+
+            next_run_pkt = now_pkt.replace(minute=20, second=0, microsecond=0)
+            if now_pkt >= next_run_pkt:
+                next_run_pkt += pd.Timedelta(hours=1)
+            rem_secs = max(0, int((next_run_pkt - now_pkt).total_seconds()))
+            rem_mins, rem_sec = divmod(rem_secs, 60)
+
             st.info(
-                f"ℹ️ Showing **{len(hourly_24_df)} of 24** upcoming forecast hours "
-                f"({hourly_24_df['time'].iloc[0].strftime('%I:%M %p')} – "
-                f"{hourly_24_df['time'].iloc[-1].strftime('%b %d, %I:%M %p PKT')}). "
-                "The full 24-hour horizon populates automatically as hourly `:50` runs accumulate."
+                f"ℹ️ Missing **{missing_str}** data as forecasts pipeline runs every 20th minute of the hour  \n"
+                f"Missing data will be populated in **{rem_mins}m {rem_sec:02d}s**"
             )
 
         latest_fc = hourly_24_df.iloc[-1]
@@ -1814,18 +1831,56 @@ if active_tab == NAV_TABS[0]:
         if reports_df.empty:
             st.info("No broadcast report published yet. Trigger `--daily` or wait for the next scheduled run.")
         else:
+            from alert_report_agents.alert_agent import aggregate_group_advisories
+
             latest_rep = reports_df.iloc[-1]
             rep_time = pd.Timestamp(latest_rep["time"]).strftime("%A, %B %d, %Y · %I:%M %p PKT")
             rep_type = str(latest_rep.get("report_type", "daily_full_day")).replace("_", " ").upper()
             rep_src = str(latest_rep.get("report_source", "groq_llm"))
-            raw_paragraphs = [p.strip() for p in str(latest_rep.get("report_text", "")).split("\n\n") if p.strip()]
+            clean_text = str(latest_rep.get("report_text", "")).replace("**", "")
+            raw_paragraphs = [p.strip() for p in clean_text.split("\n\n") if p.strip()]
             paragraphs_html = "".join(f"<p>{p}</p>" for p in raw_paragraphs)
 
+            alert_cnt = int(latest_rep.get("alert_count", 0))
             headline_text = (
                 "Urgent Air Quality & Weather Advisory Issued for Karachi"
-                if int(latest_rep.get("alert_count", 0)) > 0
+                if alert_cnt > 0
                 else "Karachi 24-Hour Weather & Air Quality Outlook"
             )
+
+            advisory_cards_html = ""
+            if alert_cnt > 0:
+                try:
+                    rep_alerts = json.loads(str(latest_rep.get("alerts_json", "[]")))
+                except Exception:
+                    rep_alerts = global_active_alerts
+
+                grouped = aggregate_group_advisories(rep_alerts)
+                gp_txt = " ".join(grouped.get("general_public") or ["Follow standard precautions."])
+                sg_txt = " ".join(grouped.get("sensitive_groups") or ["Limit prolonged outdoor exposure."])
+                ow_txt = " ".join(grouped.get("outdoor_workers") or ["Take frequent rest breaks and use protective gear."])
+
+                advisory_cards_html = f"""
+                <div style="margin-top:1.1rem; padding:1rem 1.1rem; background:rgba(239, 68, 68, 0.08); border:1px solid rgba(239, 68, 68, 0.35); border-radius:16px;">
+                  <div style="font-size:0.78rem; font-weight:800; text-transform:uppercase; letter-spacing:0.06em; color:#FCA5A5; margin-bottom:0.65rem;">
+                    🚨 Actionable Public Health & Safety Advisories
+                  </div>
+                  <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:10px; font-size:0.86rem; line-height:1.5; color:#E4E4E7;">
+                    <div style="background:#18181B; border:1px solid #2A2A32; border-radius:12px; padding:0.75rem 0.85rem;">
+                      <div style="font-weight:700; color:#BBD7EC; margin-bottom:4px;">👥 General Public</div>
+                      <div>{gp_txt}</div>
+                    </div>
+                    <div style="background:#18181B; border:1px solid #2A2A32; border-radius:12px; padding:0.75rem 0.85rem;">
+                      <div style="font-weight:700; color:#FCD34D; margin-bottom:4px;">🫁 Sensitive Groups</div>
+                      <div>{sg_txt}</div>
+                    </div>
+                    <div style="background:#18181B; border:1px solid #2A2A32; border-radius:12px; padding:0.75rem 0.85rem;">
+                      <div style="font-weight:700; color:#FCA5A5; margin-bottom:4px;">🦺 Outdoor Workers</div>
+                      <div>{ow_txt}</div>
+                    </div>
+                  </div>
+                </div>
+                """
 
             st.markdown(
                 f"""
@@ -1839,9 +1894,10 @@ if active_tab == NAV_TABS[0]:
                   </div>
                   <div class="editorial-headline">{headline_text}</div>
                   <div class="editorial-body">{paragraphs_html}</div>
+                  {advisory_cards_html}
                   <div class="editorial-footer">
                     <span>Generated by Weather Report Agent ({rep_src})</span>
-                    <span>Active Alerts Included: {int(latest_rep.get('alert_count', 0))}</span>
+                    <span>Active Alerts Included: {alert_cnt}</span>
                   </div>
                 </div>
                 """,

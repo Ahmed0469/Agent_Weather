@@ -35,6 +35,9 @@ KARACHI_TZ = ZoneInfo("Asia/Karachi")
 GROQ_API_URL = os.getenv("GROQ_API_URL", "https://api.groq.com/openai/v1/chat/completions")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 GROQ_TIMEOUT_SECONDS = 25
+GROQ_REASONING_EFFORT = os.getenv("GROQ_REASONING_EFFORT", "low")  # gpt-oss: low|medium|high
+GROQ_MAX_RETRIES = 2
+_TRANSIENT_STATUS = {408, 429, 500, 502, 503, 504}
 
 AGENT_CALL_LOG_FG = "agent_call_log"
 AGENT_CALL_LOG_VERSION = 1
@@ -163,13 +166,30 @@ def log_agent_call(
         logger.exception("[Telemetry] Failed to persist agent_call_log row: %s", exc)
 
 
+def _retry_delay(response: requests.Response, attempt: int) -> float:
+    """Honour Retry-After when present, else exponential backoff (capped at 8s)."""
+    try:
+        return min(float(response.headers.get("retry-after", 2 ** attempt)), 8.0)
+    except (TypeError, ValueError):
+        return float(min(2 ** attempt, 8))
+
+
 def invoke_groq_raw(
     agent_name: str,
     system_prompt: str,
     user_prompt: str,
-    max_tokens: int = 750,
+    max_tokens: int = 2000,
 ) -> tuple[str | None, int, str, str]:
-    """Execute Groq HTTP request and return (raw_text, latency_ms, combined_prompt, error_msg)."""
+    """Execute a Groq request and return (raw_text, latency_ms, combined_prompt, error_msg).
+
+    Safeguards:
+    - gpt-oss models are reasoning models: reasoning tokens count against `max_tokens`, which is
+      what truncated reports mid-sentence. We request low reasoning effort, hide the reasoning
+      text, and budget enough tokens for it.
+    - `finish_reason == "length"` is treated as a FAILED call (error starts with "TRUNCATED")
+      so callers can retry with a bigger budget or fall back instead of saving a cut-off report.
+    - Transient failures (429/5xx/timeouts) are retried with backoff before giving up.
+    """
     api_key = os.getenv("GROQ_API_KEY")
     combined_prompt = f"[SYSTEM] {system_prompt}\n[USER] {user_prompt}"
 
@@ -177,36 +197,72 @@ def invoke_groq_raw(
         logger.error("[%s] GROQ_API_KEY missing in environment.", agent_name)
         return None, 0, combined_prompt, "GROQ_API_KEY is not configured"
 
-    logger.info("[%s] Sending request to Groq (model=%s, url=%s)...", agent_name, GROQ_MODEL, GROQ_API_URL)
-    start_time = time.perf_counter()
-    try:
-        response = requests.post(
-            GROQ_API_URL,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": GROQ_MODEL,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "temperature": 0.35,
-                "max_tokens": max_tokens,
-            },
-            timeout=GROQ_TIMEOUT_SECONDS,
-        )
-        latency_ms = int((time.perf_counter() - start_time) * 1000)
-        response.raise_for_status()
-        data = response.json()
-        content = data["choices"][0]["message"]["content"].strip()
-        if not content:
-            raise ValueError("Groq returned an empty response")
+    payload: dict[str, Any] = {
+        "model": GROQ_MODEL,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.35,
+        "max_tokens": max_tokens,
+    }
+    if "gpt-oss" in GROQ_MODEL.lower():
+        payload["reasoning_effort"] = GROQ_REASONING_EFFORT
+        payload["include_reasoning"] = False
 
-        logger.info("[%s] Groq responded in %dms (%d chars).", agent_name, latency_ms, len(content))
-        return content, latency_ms, combined_prompt, ""
-    except Exception as exc:
-        latency_ms = int((time.perf_counter() - start_time) * 1000)
-        logger.warning("[%s] Groq request failed after %dms: %s", agent_name, latency_ms, exc)
-        return None, latency_ms, combined_prompt, str(exc)
+    logger.info("[%s] Sending request to Groq (model=%s, max_tokens=%d)...", agent_name, GROQ_MODEL, max_tokens)
+    start_time = time.perf_counter()
+    last_error = "unknown error"
+
+    for attempt in range(GROQ_MAX_RETRIES + 1):
+        try:
+            response = requests.post(
+                GROQ_API_URL,
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json=payload,
+                timeout=GROQ_TIMEOUT_SECONDS,
+            )
+            if response.status_code in _TRANSIENT_STATUS and attempt < GROQ_MAX_RETRIES:
+                delay = _retry_delay(response, attempt)
+                last_error = f"HTTP {response.status_code}"
+                logger.warning("[%s] Groq HTTP %d; retry %d/%d in %.1fs.", agent_name,
+                               response.status_code, attempt + 1, GROQ_MAX_RETRIES, delay)
+                time.sleep(delay)
+                continue
+
+            response.raise_for_status()
+            data = response.json()
+            choice = data["choices"][0]
+            latency_ms = int((time.perf_counter() - start_time) * 1000)
+            content = (choice["message"].get("content") or "").strip()
+
+            if choice.get("finish_reason") == "length":
+                usage = data.get("usage") or {}
+                msg = (
+                    f"TRUNCATED: finish_reason=length at max_tokens={max_tokens} "
+                    f"(completion_tokens={usage.get('completion_tokens')})"
+                )
+                logger.warning("[%s] %s", agent_name, msg)
+                return None, latency_ms, combined_prompt, msg
+            if not content:
+                raise ValueError("Groq returned an empty response")
+
+            logger.info("[%s] Groq responded in %dms (%d chars).", agent_name, latency_ms, len(content))
+            return content, latency_ms, combined_prompt, ""
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            last_error = str(exc)
+            if attempt < 1:  # one retry only for timeouts/connection resets
+                time.sleep(2)
+                continue
+            break
+        except requests.HTTPError as exc:
+            body = exc.response.text[:200] if exc.response is not None else ""
+            last_error = f"{exc} {body}".strip()
+            break
+        except Exception as exc:
+            last_error = str(exc)
+            break
+
+    latency_ms = int((time.perf_counter() - start_time) * 1000)
+    logger.warning("[%s] Groq request failed after %dms: %s", agent_name, latency_ms, last_error)
+    return None, latency_ms, combined_prompt, last_error

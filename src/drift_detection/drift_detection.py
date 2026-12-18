@@ -831,10 +831,11 @@ def alert_team_via_github_issue(
 
     try:
         resp = requests.post(
-            f"https://github.com/{repo}/issues",
+            f"https://api.github.com/repos/{repo}/issues",
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
             },
             json=payload,
             timeout=15,
