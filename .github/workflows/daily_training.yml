@@ -3,9 +3,6 @@ name: Run Daily Training Pipeline
 on:
   workflow_dispatch:  # Allow manual runs
 
-env:
-  PYTHON_VERSION: '3.12'
-
 jobs:
   run-daily-training-pipeline:
     runs-on: ubuntu-latest
@@ -15,16 +12,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python ${{ env.PYTHON_VERSION }}
-        uses: actions/setup-python@v5
+      - name: Install uv and set up Python
+        uses: astral-sh/setup-uv@v5
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
-          cache: 'pip'
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+      - name: Install locked dependencies
+        run: uv sync --frozen --no-dev
 
       - name: Run daily training pipeline
         env:
@@ -34,8 +29,7 @@ jobs:
           HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
           HOPSWORKS_PROJECT: ${{ secrets.HOPSWORKS_PROJECT }}
           HOPSWORKS_HOST: ${{ secrets.HOPSWORKS_HOST }}
-        run: |
-          python src/model_training/train_models.py
+        run: uv run python src/model_training/train_models.py
 
       - name: Generate daily 24-hour weather report
         env:
@@ -45,5 +39,4 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GROQ_MODEL: ${{ secrets.GROQ_MODEL }}
           GROQ_API_URL: ${{ secrets.GROQ_API_URL }}
-        run: |
-          python src/alert_report_agents/weather_report_agent.py --daily
+        run: uv run python src/alert_report_agents/weather_report_agent.py --daily

@@ -1567,7 +1567,7 @@ if active_tab == NAV_TABS[0]:
         end_24h_dt = current_hour_dt + pd.Timedelta(hours=24)
 
         hourly_24_df = (
-            ledger_df[(ledger_df["time"] >= current_hour_dt) & (ledger_df["time"] <= end_24h_dt)]
+            ledger_df[(ledger_df["time"] > current_hour_dt) & (ledger_df["time"] <= end_24h_dt)]
             .sort_values("time")
             .head(24)
             .reset_index(drop=True)
