@@ -1057,80 +1057,174 @@ def build_features(raw: Dict[str, Any]) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 # Hopsworks insert helper – wait for completion, retry once, fall back on failure
 # ---------------------------------------------------------------------------
+def _stop_active_executions(feature_group) -> None:
+    """Stop any lingering/stuck Hopsworks materialization executions."""
+    job = getattr(feature_group, "materialization_job", None)
+    if job is None:
+        return
+    try:
+        executions = job.get_executions() or []
+        for ex in executions:
+            state = str(getattr(ex, "state", "")).upper()
+            if state in {"INITIALIZING", "SUBMITTED", "RUNNING", "AGGREGATING_LOGS"}:
+                logger.warning(
+                    "Stopping lingering Hopsworks execution (id=%s, state=%s)...",
+                    getattr(ex, "id", "?"),
+                    state,
+                )
+                try:
+                    ex.stop()
+                except Exception as stop_exc:
+                    logger.warning("Failed to stop execution: %s", stop_exc)
+    except Exception as exc:
+        logger.warning("Could not inspect existing executions: %s", exc)
+
+
 def _insert_batch_with_retry(
     feature_group,
     batch_df: pd.DataFrame,
     *,
-    max_retries: int = 1,
-    timeout_seconds: int = 300,
+    max_init_retries: int = 2,
+    max_run_retries: int = 2,
+    init_timeout_seconds: int = 120,
+    running_timeout_seconds: int = 420,
+    max_total_seconds: int = 600,
     retry_delay_seconds: int = 30,
 ) -> bool:
-    """Insert one batch into Hopsworks, waiting for the job to finish.
+    """Insert one batch into Hopsworks with separate budgets for init hangs vs runtime failures."""
+    init_failures = 0
+    run_failures = 0
+    overall_start = time.monotonic()
 
-    Retries ``max_retries`` times on any failure (including a timeout), waiting
-    ``retry_delay_seconds`` before each retry attempt.
-    Returns ``True`` on success, ``False`` when all attempts are exhausted so the
-    caller can fall back to the locally saved CSV.
-    """
-    attempt = 0
     while True:
-        attempt += 1
-        try:
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(
-                    feature_group.insert,
-                    batch_df,
-                    operation="upsert",
-                    wait=True,
-                )
-                future.result(timeout=timeout_seconds)
-            logger.info(
-                "Hopsworks insert completed (attempt %d).", attempt
-            )
-            return True
-        except FuturesTimeoutError:
-            logger.warning(
-                "Hopsworks insert attempt %d/%d timed out after %ds",
-                attempt,
-                max_retries + 1,
-                timeout_seconds,
-            )
-            if attempt <= max_retries:
-                logger.info(
-                    "Waiting %ds before retry attempt %d/%d...",
-                    retry_delay_seconds,
-                    attempt + 1,
-                    max_retries + 1,
-                )
-                time.sleep(retry_delay_seconds)
-                continue
-            logger.error(
-                "Hopsworks insert timed out after %d attempts; falling back to local CSV only.",
-                max_retries + 1,
-            )
+        if (time.monotonic() - overall_start) > max_total_seconds:
+            logger.error("Hopsworks insert exceeded overall budget of %ds.", max_total_seconds)
             return False
-        except Exception as exc:  # noqa: BLE001 – any failure triggers retry/fallback
+
+        entered_running = False
+        try:
+            _stop_active_executions(feature_group)
+
+            feature_group.insert(
+                batch_df,
+                operation="upsert",
+                wait=False,
+            )
+
+            job = getattr(feature_group, "materialization_job", None)
+            if job is None:
+                logger.info("Hopsworks insert completed.")
+                return True
+
+            time.sleep(2)
+            executions = job.get_executions() or []
+            active_exec = next(
+                (
+                    ex for ex in executions
+                    if str(getattr(ex, "state", "")).upper()
+                    in {"INITIALIZING", "SUBMITTED", "RUNNING", "SUCCEEDING", "AGGREGATING_LOGS"}
+                ),
+                None,
+            )
+            if active_exec is None:
+                active_exec = job.run(await_termination=False)
+
+            attempt_start = time.monotonic()
+            running_started_ts = None
+
+            while True:
+                now = time.monotonic()
+
+                # Refresh execution status from Hopsworks API so state is never stale
+                if hasattr(active_exec, "update_status"):
+                    active_exec.update_status()
+                else:
+                    refreshed = next(
+                        (
+                            ex for ex in (job.get_executions() or [])
+                            if getattr(ex, "id", None) == getattr(active_exec, "id", None)
+                        ),
+                        active_exec,
+                    )
+                    active_exec = refreshed
+
+                state = str(getattr(active_exec, "state", "")).upper()
+                final_status = str(getattr(active_exec, "final_status", "")).upper()
+
+                if state == "FINISHED":
+                    if final_status == "SUCCEEDED":
+                        logger.info(
+                            "Hopsworks insert succeeded (init_retries=%d, run_retries=%d).",
+                            init_failures,
+                            run_failures,
+                        )
+                        return True
+                    raise RuntimeError(f"Hopsworks job finished with status: {final_status}")
+
+                if state in {"FAILED", "KILLED", "FRAMEWORK_FAILURE", "APP_MASTER_START_FAILED"}:
+                    raise RuntimeError(f"Hopsworks job failed with state: {state}")
+
+                if state in {"INITIALIZING", "SUBMITTED"}:
+                    if (now - attempt_start) > init_timeout_seconds:
+                        try:
+                            active_exec.stop()
+                        except Exception:
+                            pass
+                        raise TimeoutError(f"Stuck in {state} after {init_timeout_seconds}s")
+                else:
+                    entered_running = True
+                    if running_started_ts is None:
+                        running_started_ts = now
+                    if (now - running_started_ts) > running_timeout_seconds:
+                        try:
+                            active_exec.stop()
+                        except Exception:
+                            pass
+                        raise TimeoutError(f"Timed out in {state} after {running_timeout_seconds}s")
+
+                time.sleep(5)
+
+        except TimeoutError as exc:
+            if not entered_running:
+                init_failures += 1
+                logger.warning(
+                    "Hopsworks init hang (%d/%d): %s",
+                    init_failures,
+                    max_init_retries + 1,
+                    exc,
+                )
+                if init_failures > max_init_retries:
+                    logger.error("Exhausted Hopsworks initialization retry budget.")
+                    return False
+                time.sleep(10)
+            else:
+                run_failures += 1
+                logger.warning(
+                    "Hopsworks running timeout (%d/%d): %s",
+                    run_failures,
+                    max_run_retries + 1,
+                    exc,
+                )
+                if run_failures > max_run_retries:
+                    logger.error("Exhausted Hopsworks runtime retry budget.")
+                    return False
+                time.sleep(retry_delay_seconds)
+
+        except Exception as exc:
+            # Covers Hudi ArrayIndexOutOfBoundsException (column_stats) and job failures
+            run_failures += 1
             logger.warning(
-                "Hopsworks insert attempt %d/%d failed: %s",
-                attempt,
-                max_retries + 1,
+                "Hopsworks runtime failure (%d/%d): %s",
+                run_failures,
+                max_run_retries + 1,
                 exc,
             )
-            if attempt <= max_retries:
-                logger.info(
-                    "Waiting %ds before retry attempt %d/%d...",
-                    retry_delay_seconds,
-                    attempt + 1,
-                    max_retries + 1,
-                )
-                time.sleep(retry_delay_seconds)
-                continue
-            logger.error(
-                "Hopsworks insert failed after %d attempts; falling back to local CSV only.",
-                max_retries + 1,
-            )
-            return False
-        
+            if run_failures > max_run_retries:
+                logger.error("Exhausted Hopsworks runtime retry budget; falling back to CSV.")
+                return False
+            logger.info("Waiting %ds before runtime retry...", retry_delay_seconds)
+            time.sleep(retry_delay_seconds)
+            
 # ---------------------------------------------------------------------------
 # Hopsworks Feature Store integration
 # ---------------------------------------------------------------------------
