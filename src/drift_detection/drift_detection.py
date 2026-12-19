@@ -785,10 +785,13 @@ def alert_team_via_github_issue(
 ) -> None:
     """Open a GitHub Issue when drift triggers retraining (uses built-in GITHUB_TOKEN)."""
     token = os.getenv("GITHUB_TOKEN")
-    repo = os.getenv("GITHUB_REPOSITORY")  # Automatically set in GitHub Actions (e.g. "user/Agent_Weather")
+    repo = os.getenv("GITHUB_REPOSITORY")  # Automatically set in GitHub Actions (e.g. "Ahmed0469/Agent_Weather")
     if not token or not repo:
         logger.info("Skipping GitHub Issue alert (GITHUB_TOKEN or GITHUB_REPOSITORY not set).")
         return
+
+    owner = repo.split("/")[0].strip() if "/" in repo else ""
+    mention_user = (os.getenv("GITHUB_ALERT_MENTION") or owner).lstrip("@").strip()
 
     now_str = pd.Timestamp.now(tz=KARACHI_TZ).strftime("%Y-%m-%d %H:%M PKT")
     drifted_features = feature_results.loc[
@@ -803,11 +806,16 @@ def alert_team_via_github_issue(
     lines = [
         f"### Drift Alert & Retraining Triggered ({now_str})",
         "",
+    ]
+    if mention_user:
+        lines.extend([f"**Attention:** @{mention_user}", ""])
+
+    lines.extend([
         f"- **Drifted Feature Groups:** {summary['feature_drift_count']} (Persistence met: `{summary['persistence_met']}`)",
         f"- **Drifted Models:** {summary['model_drift_count']}",
         "- **Action Taken:** Retraining pipeline triggered automatically.",
         "",
-    ]
+    ])
 
     if not drifted_features.empty:
         lines.append("#### Shifted Features (`shift > 1.5`)")
@@ -823,11 +831,13 @@ def alert_team_via_github_issue(
             )
         lines.append("")
 
-    payload = {
+    payload: dict[str, object] = {
         "title": f"[Drift Alert] Model retraining triggered ({now_str})",
         "body": "\n".join(lines),
         "labels": ["drift-alert", "automated"],
     }
+    if mention_user:
+        payload["assignees"] = [mention_user]
 
     try:
         resp = requests.post(

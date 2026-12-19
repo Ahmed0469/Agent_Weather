@@ -940,21 +940,47 @@ def connect_hopsworks():
         return None
     return hopsworks.login(host=host or None, project=project_name, api_key_value=api_key)
 
-def _safe_read_fg(fs, name: str, version: int = 1) -> pd.DataFrame:
+def _safe_read_fg(
+    fs,
+    name: str,
+    version: int = 1,
+    time_col: str | None = None,
+    lookback_hours: int | None = None,
+) -> pd.DataFrame:
     try:
         fg = fs.get_feature_group(name=name, version=version)
+        if time_col and lookback_hours is not None:
+            cutoff_utc = pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=lookback_hours)
+            try:
+                df = fg.filter(fg[time_col] >= cutoff_utc).read(dataframe_type="pandas")
+                if df is not None:
+                    return df
+            except Exception:
+                pass
         df = fg.read(dataframe_type="pandas")
         return df if df is not None else pd.DataFrame()
     except Exception:
         return pd.DataFrame()
 
+
 @st.cache_data(ttl=300, show_spinner=False)
-def _load_fg_cached(name: str, version: int = 1) -> pd.DataFrame:
+def _load_fg_cached(
+    name: str,
+    version: int = 1,
+    time_col: str | None = None,
+    lookback_hours: int | None = None,
+) -> pd.DataFrame:
     project = connect_hopsworks()
     if project is None:
         return pd.DataFrame()
     fs = project.get_feature_store()
-    return _safe_read_fg(fs, name, version)
+    return _safe_read_fg(
+        fs,
+        name=name,
+        version=version,
+        time_col=time_col,
+        lookback_hours=lookback_hours,
+    )
 
 @st.cache_data(ttl=300, show_spinner=False)
 def _load_models_meta_cached() -> pd.DataFrame:
@@ -1019,37 +1045,78 @@ def load_all_dashboard_data_once() -> dict[str, Any]:
         popup.empty()
         return {"connected": False}
 
-    _render_loading_popup(popup, 25, "Loading weather & pollutant observations...")
-    features_df = _load_fg_cached(WEATHER_FEATURE_GROUP_NAME, WEATHER_FEATURE_GROUP_VERSION).copy()
+    now_naive_pkt = pd.Timestamp.now(tz=KARACHI_TZ).tz_localize(None)
+
+    _render_loading_popup(popup, 25, "Loading last 30 days of weather & pollutant observations...")
+    features_df = _load_fg_cached(
+        WEATHER_FEATURE_GROUP_NAME,
+        WEATHER_FEATURE_GROUP_VERSION,
+        time_col="timestamp",
+        lookback_hours=30 * 24,  # 30 days for Tab 4 EDA & SHAP
+    ).copy()
     if not features_df.empty and "timestamp" in features_df.columns:
         features_df["timestamp"] = hopsworks_timestamps_to_karachi_naive(features_df["timestamp"])
-        features_df = features_df.sort_values("timestamp").reset_index(drop=True)
+        features_df = (
+            features_df[features_df["timestamp"] >= now_naive_pkt - pd.Timedelta(days=30)]
+            .sort_values("timestamp")
+            .reset_index(drop=True)
+        )
 
-    _render_loading_popup(popup, 45, "Loading 24-hour forecast ledger...")
-    ledger_df = _load_fg_cached("forecast_ledger", 1).copy()
+    _render_loading_popup(popup, 45, "Loading 48-hour forecast ledger window...")
+    ledger_df = _load_fg_cached(
+        "forecast_ledger",
+        1,
+        time_col="time",
+        lookback_hours=48,  # 48h buffer ensures full 24h upcoming horizon is always present
+    ).copy()
     if not ledger_df.empty and "time" in ledger_df.columns:
         ledger_df["time"] = hopsworks_timestamps_to_karachi_naive(ledger_df["time"])
+        ledger_df = ledger_df[ledger_df["time"] >= now_naive_pkt - pd.Timedelta(hours=48)]
         if "ingest_time_ns" in ledger_df.columns:
             ledger_df = ledger_df.sort_values("ingest_time_ns").drop_duplicates(subset=["time"], keep="last")
         ledger_df = ledger_df.sort_values("time").reset_index(drop=True)
 
-    _render_loading_popup(popup, 62, "Loading meteorological news bulletins...")
-    reports_df = _load_fg_cached("weather_reports", 1).copy()
+    _render_loading_popup(popup, 62, "Loading recent meteorological news bulletins...")
+    reports_df = _load_fg_cached(
+        "weather_reports",
+        1,
+        time_col="time",
+        lookback_hours=7 * 24,  # 7 days ensures latest daily_full_day & alert reports are always found
+    ).copy()
     if not reports_df.empty and "time" in reports_df.columns:
         reports_df["time"] = hopsworks_timestamps_to_karachi_naive(reports_df["time"])
+        reports_df = reports_df[reports_df["time"] >= now_naive_pkt - pd.Timedelta(days=7)]
         sort_col = "ingest_time_ns" if "ingest_time_ns" in reports_df.columns else "time"
         reports_df = reports_df.sort_values(sort_col).reset_index(drop=True)
 
-    _render_loading_popup(popup, 78, "Loading LLM audit logs & drift history...")
-    calls_df = _load_fg_cached("agent_call_log", 1).copy()
+    _render_loading_popup(popup, 78, "Loading 7-day LLM audit logs & drift history...")
+    calls_df = _load_fg_cached(
+        "agent_call_log",
+        1,
+        time_col="time",
+        lookback_hours=7 * 24,  # 7 days of LLM telemetry
+    ).copy()
     if not calls_df.empty and "time" in calls_df.columns:
         calls_df["time"] = hopsworks_timestamps_to_karachi_naive(calls_df["time"])
-        calls_df = calls_df.sort_values("time", ascending=False).reset_index(drop=True)
+        calls_df = (
+            calls_df[calls_df["time"] >= now_naive_pkt - pd.Timedelta(days=7)]
+            .sort_values("time", ascending=False)
+            .reset_index(drop=True)
+        )
 
-    drift_df = _load_fg_cached("drift_log", 1).copy()
+    drift_df = _load_fg_cached(
+        "drift_log",
+        1,
+        time_col="time",
+        lookback_hours=30 * 24,  # 30 days so Retrain Status accurately tracks last retrain date
+    ).copy()
     if not drift_df.empty and "time" in drift_df.columns:
         drift_df["time"] = hopsworks_timestamps_to_karachi_naive(drift_df["time"])
-        drift_df = drift_df.sort_values("time", ascending=False).reset_index(drop=True)
+        drift_df = (
+            drift_df[drift_df["time"] >= now_naive_pkt - pd.Timedelta(days=30)]
+            .sort_values("time", ascending=False)
+            .reset_index(drop=True)
+        )
 
     _render_loading_popup(popup, 92, "Fetching registered model metrics...")
     models_meta_df = _load_models_meta_cached().copy()
@@ -1202,6 +1269,10 @@ def render_live_countdown_banner(last_hourly_str: str, last_daily_str: str):
         align-items: center;
         gap: 8px;
         min-width: 0;
+        transition: border-color 0.3s ease;
+      }}
+      .timer-card.running {{
+        border-color: rgba(251, 191, 36, 0.55);
       }}
       .timer-title {{
         font-size: 11.5px;
@@ -1216,11 +1287,14 @@ def render_live_countdown_banner(last_hourly_str: str, last_daily_str: str):
       .timer-digits {{
         font-family: 'Source Sans 3', 'Source Sans', 'Segoe UI', system-ui, sans-serif;
         font-variant-numeric: tabular-nums;
-        font-size: 22px;
+        font-size: 21px;
         font-weight: 800;
         color: #BBD7EC;
         margin: 2px 0;
         white-space: nowrap;
+      }}
+      .timer-card.running .timer-digits {{
+        color: #FCD34D;
       }}
       .timer-sub {{
         font-size: 11.5px;
@@ -1240,67 +1314,92 @@ def render_live_countdown_banner(last_hourly_str: str, last_daily_str: str):
         .timer-wrap {{ gap: 8px; }}
         .timer-card {{ padding: 10px 11px; border-radius: 14px; }}
         .timer-title {{ font-size: 9.5px; }}
-        .timer-digits {{ font-size: 16.5px; }}
+        .timer-digits {{ font-size: 16px; }}
         .timer-sub {{ font-size: 10px; }}
         .timer-ico {{ display: none; }}
       }}
     </style>
     <div class="timer-wrap">
-      <div class="timer-card">
+      <div id="hourly-card" class="timer-card">
         <div style="min-width:0; flex:1;">
-          <div class="timer-title">⚡ Hourly LangGraph Agents Pipeline Run (Every Hour 20th Min)</div>
+          <div class="timer-title">⚡ Hourly LangGraph Pipeline (:20 Trigger · ~20m Runtime)</div>
           <div id="hourly-timer" class="timer-digits">--h --m --s</div>
-          <div class="timer-sub">Runs the hourly LangGraph Agentic Pipeline · Last: <span style="color:#E4E4E7;">{last_hourly_str}</span></div>
+          <div id="hourly-sub" class="timer-sub">Last sync: <span style="color:#E4E4E7;">{last_hourly_str}</span></div>
         </div>
         <div class="timer-ico">🛰️</div>
       </div>
-      <div class="timer-card">
+      <div id="daily-card" class="timer-card">
         <div style="min-width:0; flex:1;">
-          <div class="timer-title">🗓️ Daily Training and Weather Report Run (07:50 AM PKT)</div>
+          <div class="timer-title">🗓️ Daily Training & Report (07:50 AM PKT · ~20m Runtime)</div>
           <div id="daily-timer" class="timer-digits">--h --m --s</div>
-          <div class="timer-sub">Publishes 24h news bulletin & performs the daily training · Last: <span style="color:#E4E4E7;">{last_daily_str}</span></div>
+          <div id="daily-sub" class="timer-sub">Last report: <span style="color:#E4E4E7;">{last_daily_str}</span></div>
         </div>
         <div class="timer-ico">🧠</div>
       </div>
     </div>
     <script>
+      function fmt(ms) {{
+        const s = Math.max(0, Math.floor(ms / 1000));
+        const hrs = String(Math.floor(s / 3600)).padStart(2, '0');
+        const mins = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+        const secs = String(s % 60).padStart(2, '0');
+        return `${{hrs}}h ${{mins}}m ${{secs}}s`;
+      }}
+
       function updateTimers() {{
         const now = new Date();
         const utcMs = now.getTime() + (now.getTimezoneOffset() * 60000);
         const pktNow = new Date(utcMs + (5 * 3600000));
+        const minNow = pktNow.getMinutes();
 
-        // Next 20th minute of the hour in PKT
-        const nextHourly = new Date(pktNow);
-        nextHourly.setMinutes(20, 0, 0);
-        if (pktNow >= nextHourly) {{
-          nextHourly.setHours(nextHourly.getHours() + 1);
-        }}
-        const diffH = Math.max(0, nextHourly - pktNow);
+        // 1. Hourly Pipeline: Triggers at :20, finishes upload around :40
+        const hCard = document.getElementById('hourly-card');
+        const hDigits = document.getElementById('hourly-timer');
+        const hSub = document.getElementById('hourly-sub');
 
-        // Next 07:50 AM PKT daily run
-        const nextDaily = new Date(pktNow);
-        nextDaily.setHours(7, 50, 0, 0);
-        if (pktNow >= nextDaily) {{
-          nextDaily.setDate(nextDaily.getDate() + 1);
-        }}
-        const diffD = Math.max(0, nextDaily - pktNow);
-
-        function fmt(ms) {{
-          const s = Math.floor(ms / 1000);
-          const hrs = String(Math.floor(s / 3600)).padStart(2, '0');
-          const mins = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
-          const secs = String(s % 60).padStart(2, '0');
-          return `${{hrs}}h ${{mins}}m ${{secs}}s`;
+        if (minNow >= 20 && minNow < 40) {{
+          const finishHourly = new Date(pktNow);
+          finishHourly.setMinutes(40, 0, 0);
+          hCard.classList.add('running');
+          hDigits.innerText = `Running · Ready in ${{fmt(finishHourly - pktNow)}}`;
+          hSub.innerHTML = `<span style="color:#FCD34D;">GitHub Actions executing & uploading to Hopsworks (:20 → :40)</span>`;
+        }} else {{
+          const nextHourly = new Date(pktNow);
+          nextHourly.setMinutes(20, 0, 0);
+          if (pktNow >= nextHourly) nextHourly.setHours(nextHourly.getHours() + 1);
+          hCard.classList.remove('running');
+          hDigits.innerText = fmt(nextHourly - pktNow);
+          hSub.innerHTML = `Triggers at :20, uploads by :40 · Last: <span style="color:#E4E4E7;">{last_hourly_str}</span>`;
         }}
 
-        document.getElementById('hourly-timer').innerText = fmt(diffH);
-        document.getElementById('daily-timer').innerText = fmt(diffD);
+        // 2. Daily Pipeline: Triggers at 07:50 AM PKT, finishes upload around 08:10 AM PKT
+        const dCard = document.getElementById('daily-card');
+        const dDigits = document.getElementById('daily-timer');
+        const dSub = document.getElementById('daily-sub');
+
+        const startDailyToday = new Date(pktNow);
+        startDailyToday.setHours(7, 50, 0, 0);
+        const endDailyToday = new Date(pktNow);
+        endDailyToday.setHours(8, 10, 0, 0);
+
+        if (pktNow >= startDailyToday && pktNow < endDailyToday) {{
+          dCard.classList.add('running');
+          dDigits.innerText = `Running · Ready in ${{fmt(endDailyToday - pktNow)}}`;
+          dSub.innerHTML = `<span style="color:#FCD34D;">Training models & publishing bulletin (07:50 → 08:10 AM PKT)</span>`;
+        }} else {{
+          const nextDaily = new Date(startDailyToday);
+          if (pktNow >= endDailyToday) nextDaily.setDate(nextDaily.getDate() + 1);
+          dCard.classList.remove('running');
+          dDigits.innerText = fmt(nextDaily - pktNow);
+          dSub.innerHTML = `Triggers 07:50 AM, ready ~08:10 AM · Last: <span style="color:#E4E4E7;">{last_daily_str}</span>`;
+        }}
       }}
       updateTimers();
       setInterval(updateTimers, 1000);
     </script>
     """
     components.html(html, height=112)
+
 
 
 # --------------------------------------------------------------------------- #
@@ -1573,13 +1672,6 @@ if active_tab == NAV_TABS[0]:
             .reset_index(drop=True)
         )
 
-        if hourly_24_df.empty:
-            st.warning(
-                "No upcoming forecast hours found in `forecast_ledger` yet. "
-                "Trigger an hourly inference run or wait for the next `:20` schedule."
-            )
-            st.stop()
-
         if len(hourly_24_df) < 24:
             expected_hours = pd.date_range(
                 start=current_hour_dt + pd.Timedelta(hours=1),
@@ -1594,16 +1686,90 @@ if active_tab == NAV_TABS[0]:
                 ts.strftime("%b %d, %I:%M %p PKT") for ts in missing_hours
             )
 
-            next_run_pkt = now_pkt.replace(minute=20, second=0, microsecond=0)
-            if now_pkt >= next_run_pkt:
-                next_run_pkt += pd.Timedelta(hours=1)
-            rem_secs = max(0, int((next_run_pkt - now_pkt).total_seconds()))
-            rem_mins, rem_sec = divmod(rem_secs, 60)
+            # Pipeline triggers at :20 and takes ~20 mins to upload (completes at :40)
+            trigger_pkt = now_pkt.replace(minute=20, second=0, microsecond=0)
+            ready_pkt = now_pkt.replace(minute=40, second=0, microsecond=0)
+            if now_pkt >= ready_pkt:
+                trigger_pkt += pd.Timedelta(hours=1)
+                ready_pkt += pd.Timedelta(hours=1)
 
-            st.info(
-                f"ℹ️ Missing **{missing_str}** data as forecasts pipeline runs every 20th minute of the hour  \n"
-                f"Missing data will be populated in **{rem_mins}m {rem_sec:02d}s**"
-            )
+            trigger_epoch_ms = int(trigger_pkt.timestamp() * 1000)
+            ready_epoch_ms = int(ready_pkt.timestamp() * 1000)
+            ready_time_label = ready_pkt.strftime("%I:%M %p PKT")
+
+            missing_banner_html = f"""
+            <style>
+              * {{ box-sizing: border-box; }}
+              body {{
+                margin: 0;
+                padding: 0;
+                background: transparent;
+                font-family: "Source Sans", "Segoe UI", system-ui, sans-serif;
+              }}
+              .missing-alert {{
+                background: rgba(56, 189, 248, 0.12);
+                border: 1px solid rgba(187, 215, 236, 0.35);
+                border-radius: 14px;
+                padding: 13px 16px;
+                color: #E0F2FE;
+                font-size: 14px;
+                line-height: 1.55;
+              }}
+              .missing-alert b {{
+                color: #FFFFFF;
+              }}
+              .timer-highlight {{
+                color: #BBD7EC;
+                font-weight: 700;
+                font-variant-numeric: tabular-nums;
+              }}
+              .running-badge {{
+                color: #FCD34D;
+                font-weight: 700;
+              }}
+              .refresh-ready {{
+                color: #6EE7B7;
+                font-weight: 700;
+              }}
+            </style>
+            <div class="missing-alert">
+              <div>
+                ℹ️ Missing <b>{missing_str}</b> data — the GitHub Actions pipeline triggers at the <b>20th minute</b> of each hour and takes <b>~20 mins</b> to finish uploading to Hopsworks (ready around <b>{ready_time_label}</b>).
+              </div>
+              <div id="missing-status-line" style="margin-top: 4px;">
+                Missing data will be populated in <span id="missing-countdown" class="timer-highlight">--m --s</span>
+              </div>
+            </div>
+            <script>
+              const triggerMs = {trigger_epoch_ms};
+              const readyMs = {ready_epoch_ms};
+              const statusLine = document.getElementById("missing-status-line");
+
+              function formatMinSec(ms) {{
+                const totalSecs = Math.max(0, Math.floor(ms / 1000));
+                const mins = Math.floor(totalSecs / 60);
+                const secs = String(totalSecs % 60).padStart(2, "0");
+                return `${{mins}}m ${{secs}}s`;
+              }}
+
+              function tickMissingTimer() {{
+                const nowMs = Date.now();
+                if (nowMs >= readyMs) {{
+                  statusLine.innerHTML = '<span class="refresh-ready">✅ Click the Refresh Data button to populate full data</span>';
+                  return;
+                }}
+                if (nowMs >= triggerMs) {{
+                  statusLine.innerHTML = `<span class="running-badge">⚙️ Pipeline currently running & uploading to Hopsworks</span> · Missing data will be populated in <span class="timer-highlight">${{formatMinSec(readyMs - nowMs)}}</span>`;
+                }} else {{
+                  statusLine.innerHTML = `⏳ Starts at :20 (in ${{formatMinSec(triggerMs - nowMs)}}) · Missing data will be populated in <span class="timer-highlight">${{formatMinSec(readyMs - nowMs)}}</span>`;
+                }}
+              }}
+
+              tickMissingTimer();
+              setInterval(tickMissingTimer, 1000);
+            </script>
+            """
+            components.html(missing_banner_html, height=84)
 
         latest_fc = hourly_24_df.iloc[-1]
         pm25_val = float(latest_fc.get("pm2_5", np.nan))
@@ -1832,16 +1998,24 @@ if active_tab == NAV_TABS[0]:
             st.info("No broadcast report published yet. Trigger `--daily` or wait for the next scheduled run.")
         else:
             from alert_report_agents.alert_agent import aggregate_group_advisories
+            import re
+            import textwrap
 
             latest_rep = reports_df.iloc[-1]
             rep_time = pd.Timestamp(latest_rep["time"]).strftime("%A, %B %d, %Y · %I:%M %p PKT")
             rep_type = str(latest_rep.get("report_type", "daily_full_day")).replace("_", " ").upper()
             rep_src = str(latest_rep.get("report_source", "groq_llm"))
             clean_text = str(latest_rep.get("report_text", "")).replace("**", "")
-            raw_paragraphs = [p.strip() for p in clean_text.split("\n\n") if p.strip()]
+            alert_cnt = int(latest_rep.get("alert_count", 0))
+
+            # Remove duplicated inline group advisory paragraph when rendering structured advisory cards
+            raw_paragraphs = [
+                p.strip()
+                for p in clean_text.split("\n\n")
+                if p.strip() and not (alert_cnt > 0 and p.strip().startswith("General public:"))
+            ]
             paragraphs_html = "".join(f"<p>{p}</p>" for p in raw_paragraphs)
 
-            alert_cnt = int(latest_rep.get("alert_count", 0))
             headline_text = (
                 "Urgent Air Quality & Weather Advisory Issued for Karachi"
                 if alert_cnt > 0
@@ -1856,11 +2030,11 @@ if active_tab == NAV_TABS[0]:
                     rep_alerts = global_active_alerts
 
                 grouped = aggregate_group_advisories(rep_alerts)
-                gp_txt = " ".join(grouped.get("general_public") or ["Follow standard precautions."])
-                sg_txt = " ".join(grouped.get("sensitive_groups") or ["Limit prolonged outdoor exposure."])
-                ow_txt = " ".join(grouped.get("outdoor_workers") or ["Take frequent rest breaks and use protective gear."])
+                gp_txt = re.sub(r"^\[.*?\]\s*", "", " ".join(grouped.get("general_public") or ["Follow standard precautions."]))
+                sg_txt = re.sub(r"^\[.*?\]\s*", "", " ".join(grouped.get("sensitive_groups") or ["Limit prolonged outdoor exposure."]))
+                ow_txt = re.sub(r"^\[.*?\]\s*", "", " ".join(grouped.get("outdoor_workers") or ["Take frequent rest breaks and use protective gear."]))
 
-                advisory_cards_html = f"""
+                advisory_cards_html = textwrap.dedent(f"""
                 <div style="margin-top:1.1rem; padding:1rem 1.1rem; background:rgba(239, 68, 68, 0.08); border:1px solid rgba(239, 68, 68, 0.35); border-radius:16px;">
                   <div style="font-size:0.78rem; font-weight:800; text-transform:uppercase; letter-spacing:0.06em; color:#FCA5A5; margin-bottom:0.65rem;">
                     🚨 Actionable Public Health & Safety Advisories
@@ -1880,10 +2054,11 @@ if active_tab == NAV_TABS[0]:
                     </div>
                   </div>
                 </div>
-                """
+                """).strip()
 
-            st.markdown(
-                f"""
+            bulletin_html = "\n".join(
+                line.lstrip()
+                for line in f"""
                 <div class="editorial-paper">
                   <div class="editorial-masthead">
                     <div>
@@ -1900,9 +2075,11 @@ if active_tab == NAV_TABS[0]:
                     <span>Active Alerts Included: {alert_cnt}</span>
                   </div>
                 </div>
-                """,
-                unsafe_allow_html=True,
+                """.splitlines()
+                if line.strip()
             )
+
+            st.markdown(bulletin_html, unsafe_allow_html=True)
 
 # =========================================================================== #
 # TAB 2: INTERACTIVE NODE-GRAPH ARCHITECTURE & MODULE PERFORMANCE

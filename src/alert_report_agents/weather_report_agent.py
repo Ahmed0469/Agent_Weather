@@ -539,7 +539,7 @@ def _generate_llm_report(
         text = _clean_report_text(raw)
         problems = _validate_report_text(text, alerts, summary)
         if not problems:
-            log_agent_call(AGENT_NAME, combined, raw, latency_ms, "success", "")
+            log_agent_call(AGENT_NAME, combined, raw, latency_ms, "success", "None")
             return text, ""
 
         last_err = "validation failed: " + "; ".join(problems)
