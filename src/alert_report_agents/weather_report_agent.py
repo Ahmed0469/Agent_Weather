@@ -641,7 +641,7 @@ def _persist_weather_report(
             return
 
         prepared = prepare_hudi_upsert(pd.DataFrame([entry]), ["time"], precombine_key=PRECOMBINE_KEY)
-        _insert_batch_with_retry(fg, prepared, max_retries=1, retry_delay_seconds=15)
+        _insert_batch_with_retry(fg, prepared)
         _PRIOR_REPORT_CACHE = entry
         logger.info("[Report Agent] Successfully saved report_id=%d to '%s'.", report_id, WEATHER_REPORTS_FG)
     except Exception as exc:

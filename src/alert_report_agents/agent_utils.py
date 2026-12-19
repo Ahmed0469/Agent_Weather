@@ -160,7 +160,7 @@ def log_agent_call(
             ["time"],
             precombine_key=PRECOMBINE_KEY,
         )
-        _insert_batch_with_retry(fg, prepared, max_retries=1, retry_delay_seconds=15)
+        _insert_batch_with_retry(fg, prepared)
         logger.info("[Telemetry] Successfully persisted call_id=%d to '%s'.", call_id, AGENT_CALL_LOG_FG)
     except Exception as exc:
         logger.exception("[Telemetry] Failed to persist agent_call_log row: %s", exc)
